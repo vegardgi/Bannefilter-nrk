@@ -10,7 +10,7 @@ _STEMS = ["faen", "fanken", "jævl", "jævel", "helvete", "hælvete", "helsike",
           "fitte", "kukk", "mørkuk", "hestkuk", "pikk", "dritt", "drit", "ræv", "rasshøl",
           "forbann", "fuck", "føkk", "fakk", "shit", "bitch", "hore", "kødd", "pokker"]
 _EXACT = ["fan", "fæn", "kuk", "kuken", "hora", "pule", "pult", "piss", "søren"]
-_ALLOW = ["pikkolo", "skritt", "pissoar", "drite", "driter", "horer"]
+_ALLOW = ["pikkolo", "skritt", "pissoar"]
 
 DEFAULT_WORDLIST: list[dict] = (
     [{"word": w, "match": "stem"} for w in _STEMS]
