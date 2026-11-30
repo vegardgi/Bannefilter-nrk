@@ -33,7 +33,8 @@ def find_hits(transcript: dict, wordlist: list[dict]) -> list[dict]:
     stems = sorted((w for w, m in wl if m == "stem" and w), key=len, reverse=True)
     hits = []
     for si, seg in enumerate(transcript.get("segments", [])):
-        for w in seg.get("words", []):
+        words = seg.get("words", [])
+        for wi, w in enumerate(words):
             n = normalize(w["w"])
             if not n or n in allow:
                 continue
@@ -43,5 +44,7 @@ def find_hits(transcript: dict, wordlist: list[dict]) -> list[dict]:
             hits.append({"word": w["w"], "norm": n, "rule": rule,
                          "start": round(float(w["start"]), 3), "end": round(float(w["end"]), 3),
                          "p": round(float(w.get("p", 1.0)), 3),
-                         "segment": si, "context": seg.get("text", "")})
+                         "segment": si,
+                         # noen ord før og etter, ikke hele (ofte lange) segmentet
+                         "context": " ".join(x["w"] for x in words[max(0, wi - 7):wi + 8])})
     return hits

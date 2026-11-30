@@ -79,7 +79,42 @@ def fetch_manifest(program_id: str) -> dict:
     except (NrkError, ValueError):
         pass
     return {"id": program_id, "title": title,
-            "duration_s": _duration_s(playable.get("duration")), "hls_url": clear[0]["url"]}
+            "duration_s": _duration_s(playable.get("duration")),
+            "hls_url": _best_quality_url(clear[0]["url"])}
+
+
+def _best_quality_url(url: str) -> str:
+    """Manifestlenken har ?adap=small, som begrenser til 720p. Uten parameteren
+    tilbys også 1080p. Bruk den hvis den svarer, ellers original lenke."""
+    bare = url.split("?", 1)[0]
+    if bare == url:
+        return url
+    try:
+        if b"#EXTM3U" in _get(bare, "*/*")[:200]:
+            return bare
+    except NrkError:
+        pass
+    return url
+
+
+def _best_program_map(hls_url: str) -> list[str]:
+    """Velg HLS-varianten med høyest oppløsning (video + tilhørende lyd)."""
+    try:
+        pr = subprocess.run(["ffprobe", "-v", "error", "-show_programs", "-of", "json", hls_url],
+                            capture_output=True, text=True, timeout=120)
+        best = None
+        for prog in json.loads(pr.stdout).get("programs", []):
+            streams = prog.get("streams", [])
+            h = max((st.get("height") or 0 for st in streams if st.get("codec_type") == "video"),
+                    default=0)
+            has_audio = any(st.get("codec_type") == "audio" for st in streams)
+            if h and has_audio and (best is None or h > best[0]):
+                best = (h, prog["program_id"])
+        if best:
+            return ["-map", f"0:p:{best[1]}:v:0", "-map", f"0:p:{best[1]}:a:0"]
+    except (ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    return ["-map", "0:v:0", "-map", "0:a:0"]
 
 
 def download_media(hls_url: str, out_mp4: Path, progress_cb=None) -> None:
@@ -89,7 +124,7 @@ def download_media(hls_url: str, out_mp4: Path, progress_cb=None) -> None:
     tmp = out_mp4.with_suffix(".part.mp4")
     total = 0.0
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
-           "-i", hls_url, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
+           "-i", hls_url, *_best_program_map(hls_url), "-c", "copy",
            "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(tmp)]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if progress_cb:

@@ -149,10 +149,10 @@ def test_full_pipeline_and_cache(env):
         ("Faen", 1.0, "faen"), ("helvetes", 3.0, "helvete"), ("faen", 7.0, "faen")]
     assert all(h["replacement"] == "beep" and h["enabled"] for h in hits)
     assert {"id", "program_id", "context", "recording_id", "end"} <= set(hits[0])
-    # 16 kHz-filen ryddes, kilde og video finnes
+    # kilde og video finnes; 16 kHz-filen beholdes til finjustering
     pdir = env.data / "programs" / "MUHH69000118"
     assert (pdir / "source.mp4").exists() and (pdir / "video.mp4").exists()
-    assert not (pdir / "audio16k.wav").exists()
+    assert (pdir / "audio16k.wav").exists()
     assert not list(pdir.glob("*.part*"))
     # Cache: samme lenke gir samme program uten nytt arbeid
     r = env.client.post("/api/programs", json={"url": "https://tv.nrk.no/se?v=MUHH69000118"})

@@ -24,7 +24,11 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 Åpne <http://localhost:8000> – eller `http://<mac-ens-navn>.local:8000` fra iPhone/iPad
-på samme nett. Første transkribering laster ned Whisper-modellen (ca. 3 GB for large).
+på samme nett. Første transkribering laster ned Whisper-modellen (ca. 6 GB for large) og en mindre
+modell for finjustering av tidskoder (ca. 1,2 GB).
+
+Opptak av egne erstatningsord krever mikrofontilgang, som nettlesere bare gir på
+`localhost` (eller https). Gjør derfor opptak i nettleseren på Mac-en selv.
 
 Data (database, nedlastede programmer, opptak) lagres i `./data`. Annen plassering:
 `BANNEFILTER_DATA=/sti/til/mappe uv run uvicorn ...`
@@ -36,7 +40,7 @@ lagrede transkripsjonen, så det går på sekunder i stedet for å transkribere 
 
 Standard er `NbAiLab/nb-whisper-large-verbatim` (NB-Whisper fra Nasjonalbiblioteket,
 «verbatim» beholder banning og muntlig språk). Den er mest treffsikker, men treg på CPU
-– regn med omtrent sanntid eller litt raskere på en nyere Mac. Velg en mindre modell med
+– målt til ca. 2× sanntid på 4 CPU-kjerner (44 min program på ca. 20 min). Velg en mindre modell med
 miljøvariabelen `BANNEFILTER_MODEL`:
 
 | Modell | Fart | Treffsikkerhet |

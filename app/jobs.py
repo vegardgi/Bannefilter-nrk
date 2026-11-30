@@ -8,6 +8,7 @@ jobber kan gjenopptas etter omstart.
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import os
 import queue
@@ -36,10 +37,18 @@ class Modules:
     """Lat import av pipeline-modulene. Kan overstyres (tester) med et oppslag
     {navn: modul-lignende objekt}."""
 
-    NAMES = ("nrk", "transcribe", "matcher", "audio")
+    NAMES = ("nrk", "transcribe", "matcher", "audio", "align")
 
     def __init__(self, overrides: Mapping[str, Any] | None = None):
         self._overrides = dict(overrides or {})
+
+    @property
+    def overrides(self) -> dict:
+        return self._overrides
+
+    @property
+    def has_overrides(self) -> bool:
+        return bool(self._overrides)
 
     def __getattr__(self, name: str) -> Any:
         if name not in self.NAMES:
@@ -261,8 +270,7 @@ class JobRunner:
             self.db.save_transcript(pid, transcript)
             if p.get("duration_s") is None and transcript.get("duration"):
                 self.db.update_program(pid, duration_s=float(transcript["duration"]))
-        # 16 kHz-filen trengs ikke lenger når transkripsjonen er lagret.
-        wav.unlink(missing_ok=True)
+        # 16 kHz-filen beholdes: finjustering av tidskoder (forced alignment) trenger den.
 
         # 4+5) matching + building
         self._match_and_build(pid, source)
@@ -285,6 +293,40 @@ class JobRunner:
             log.exception("Feil under ny bygging av %s", pid)
             self._fail(pid, f"Klarte ikke å bygge lydsporet på nytt: {e}", dirty=True)
 
+    def _refine(self, pid: str, source: Path, transcript: dict, found: list[dict]) -> list[dict]:
+        """Finjusterer tidskodene med forced alignment. Resultatet caches per treff
+        (Whisper-start + ord), så ombygging ikke justerer de samme treffene på nytt
+        og treffene beholder stabile tider/id-er."""
+        if self.m.has_overrides and "align" not in self.m.overrides:
+            return found  # tester med falske moduler
+        pdir = program_dir(self.data_dir, pid)
+        cache_file = pdir / "align.json"
+        try:
+            cache = json.loads(cache_file.read_text())
+        except (OSError, ValueError):
+            cache = {}
+        key = lambda h: f"{float(h['start']):.3f}|{h.get('norm') or h.get('word')}"
+        todo = [h for h in found if key(h) not in cache]
+        if todo:
+            try:
+                wav = pdir / "audio16k.wav"
+                if not wav.exists():
+                    tmp = pdir / "audio16k.part.wav"
+                    self.m.nrk.extract_wav16k(source, tmp)
+                    os.replace(tmp, wav)
+                refined = self.m.align.refine_hits(wav, transcript, todo)
+                for h, r in zip(todo, refined):
+                    cache[key(h)] = {"start": r["start"], "end": r["end"],
+                                     "aligned": bool(r.get("aligned"))}
+                cache_file.write_text(json.dumps(cache))
+            except Exception:
+                log.exception("Finjustering av tidskoder feilet for %s – bruker Whisper-tidene", pid)
+        out = []
+        for h in found:
+            c = cache.get(key(h))
+            out.append({**h, "start": c["start"], "end": c["end"]} if c else h)
+        return out
+
     def _match_and_build(self, pid: str, source: Path) -> None:
         pdir = program_dir(self.data_dir, pid)
 
@@ -296,6 +338,7 @@ class JobRunner:
         words = self.db.list_words()
         wordlist = [{"word": w["word"], "match": w["match"]} for w in words if w["enabled"]]
         found = self.m.matcher.find_hits(transcript, wordlist)
+        found = self._refine(pid, source, transcript, found)
         self._check(pid)
         hits = self.db.replace_hits(pid, found)
 
