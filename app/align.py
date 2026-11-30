@@ -45,6 +45,7 @@ MIN_WORD_S = 0.06
 MAX_WORD_S = 1.5
 MIN_WORD_PROB = 0.25         # snitt ramme-sannsynlighet for ordets tokens
 MIN_WINDOW_PROB = 0.20       # snitt for alle tokens i vinduet (tekst/lyd passer sammen)
+MIN_LLR = 0.2                # nats per token ordet må forbedre stien med (svakt kalibrert)
 FAR_FROM_WHISPER_S = 1.5     # avstand mellom intervallene som krever ekstra sikkerhet
 FAR_MIN_WORD_PROB = 0.60
 
@@ -409,6 +410,14 @@ def build_targets(words: list[Word], lo: int, hi: int, vocab: dict[str, int],
     return tokens, spans
 
 
+def word_probability(scores: np.ndarray, token_frames: list[tuple[int, int]]) -> float:
+    """Snitt ramme-sannsynlighet over rammene forced_align har gitt ordets tokens."""
+    frames = [scores[a:b] for a, b in token_frames if b > a]
+    if not frames:
+        return 0.0
+    return float(np.exp(np.concatenate(frames)).mean())
+
+
 def _needed_frames(tokens: list[int]) -> int:
     return len(tokens) + sum(1 for a, b in zip(tokens, tokens[1:]) if a == b)
 
@@ -422,10 +431,12 @@ class AlignResult:
     ok: bool
     reason: str = ""
     how: str = ""
+    llr: float = math.inf  # log-likelihood-forhold per token: med vs. uten ordet
 
 
 def evaluate(start: float, end: float, word_prob: float, window_prob: float,
-             w_start: float, w_end: float, at_edge: bool) -> tuple[bool, str]:
+             w_start: float, w_end: float, at_edge: bool,
+             llr: float = math.inf) -> tuple[bool, str]:
     """Er justeringen troverdig nok til å erstatte Whisper-tidene?"""
     dur = end - start
     if dur < MIN_WORD_S:
@@ -438,6 +449,8 @@ def evaluate(start: float, end: float, word_prob: float, window_prob: float,
         return False, f"lav vindussannsynlighet ({window_prob:.2f})"
     if at_edge:
         return False, "ordet havnet i kanten av lydvinduet"
+    if llr < MIN_LLR:
+        return False, f"lyden forklares like godt uten ordet ({llr:.1f})"
     dist = max(0.0, w_start - end, start - w_end)
     if dist > FAR_FROM_WHISPER_S and word_prob < FAR_MIN_WORD_PROB:
         return False, f"langt fra Whisper ({dist:.1f} s) og usikker ({word_prob:.2f})"
@@ -454,6 +467,17 @@ def _better(a: AlignResult | None, b: AlignResult | None) -> AlignResult | None:
     return a if a.word_prob >= b.word_prob else b
 
 
+def _path_score(aligner: _Aligner, log_probs, tokens: list[int]):
+    """(etiketter, ramme-scores, total log-sannsynlighet) for beste sti, eller None."""
+    if not tokens:
+        lp = log_probs[0, :, aligner.blank].numpy()
+        return None, lp, float(lp.sum())
+    if log_probs.shape[1] < _needed_frames(tokens):
+        return None
+    labels, scores = aligner.align(log_probs, tokens)
+    return labels, scores, float(scores.sum())
+
+
 def align_in_window(aligner: _Aligner, log_probs, t0: float, t1: float, total_s: float,
                     words: list[Word], i: int, contexts: list[tuple[int, int, str]]
                     ) -> AlignResult | None:
@@ -463,40 +487,49 @@ def align_in_window(aligner: _Aligner, log_probs, t0: float, t1: float, total_s:
     eller bare etter – og hver skrivemåte av treffordet. Alle hypoteser dekker de
     samme rammene, så den med høyest total log-sannsynlighet for hele stien vinner:
     utelatt tale må da forklares som «blank» og straffes, mens et naboord Whisper
-    har funnet på (uten lyd) straffer konteksten som tar det med."""
+    har funnet på (uten lyd) straffer konteksten som tar det med.
+
+    Til slutt sammenlignes vinneren med samme kontekst *uten* treffordet
+    (log-likelihood-forhold per token): forklarer lyden seg like godt uten ordet,
+    er det trolig ikke der vi fant det."""
     fr = aligner.frame_s
     n_frames = log_probs.shape[1]
-    best, best_total = None, -math.inf
+    best = None  # (total, lo, hi, how, variant, labels, scores, tokens, spans)
     for lo, hi, how in contexts:
         for variant in word_variants(words[i].text) or [None]:
             override = {i: variant} if variant is not None else None
             tokens, spans = build_targets(words, lo, hi, aligner.vocab, aligner.sep, override)
-            if i not in spans or n_frames < _needed_frames(tokens):
+            if i not in spans:
                 continue
-            labels, scores = aligner.align(log_probs, tokens)
-            total = float(scores.sum())
-            if total <= best_total:
+            res = _path_score(aligner, log_probs, tokens)
+            if res is None:
                 continue
-            tspans = token_spans(labels, aligner.blank, len(tokens))
-            a, b = spans[i]
-            ws = [s for s in tspans[a:b] if s is not None]
-            if not ws:
-                continue
-            f0, f1 = ws[0][0], ws[-1][1]
-            start, end = t0 + f0 * fr, t0 + f1 * fr
-            word_frames = np.concatenate([np.arange(*s) for s in ws])
-            word_prob = float(np.exp(scores[word_frames]).mean())
-            nonblank = labels != aligner.blank
-            window_prob = float(np.exp(scores[nonblank]).mean()) if nonblank.any() else 0.0
-            # Ordet presset helt ut mot kanten der lyden er kuttet tyder på at det
-            # egentlig ligger utenfor vinduet.
-            at_edge = (f0 <= 1 and t0 > 0.0) or (f1 >= n_frames - 1 and t1 < total_s)
-            ok, reason = evaluate(start, end, word_prob, window_prob,
-                                  words[i].start, words[i].end, at_edge)
-            best = AlignResult(round(start, 3), round(end, 3), word_prob, window_prob, ok,
-                               reason, f"{how}:{variant}")
-            best_total = total
-    return best
+            labels, scores, total = res
+            if best is None or total > best[0]:
+                best = (total, lo, hi, how, variant, labels, scores, tokens, spans)
+    if best is None:
+        return None
+    total, lo, hi, how, variant, labels, scores, tokens, spans = best
+    tspans = token_spans(labels, aligner.blank, len(tokens))
+    a, b = spans[i]
+    ws = [s for s in tspans[a:b] if s is not None]
+    if not ws:
+        return None
+    f0, f1 = ws[0][0], ws[-1][1]
+    start, end = t0 + f0 * fr, t0 + f1 * fr
+    word_prob = word_probability(scores, ws)
+    nonblank = labels != aligner.blank
+    window_prob = float(np.exp(scores[nonblank]).mean()) if nonblank.any() else 0.0
+    base_tokens, _ = build_targets(words, lo, hi, aligner.vocab, aligner.sep, {i: ""})
+    base = _path_score(aligner, log_probs, base_tokens)
+    llr = (total - base[2]) / (b - a) if base is not None else math.inf
+    # Ordet presset helt ut mot kanten der lyden er kuttet tyder på at det
+    # egentlig ligger utenfor vinduet.
+    at_edge = (f0 <= 1 and t0 > 0.0) or (f1 >= n_frames - 1 and t1 < total_s)
+    ok, reason = evaluate(start, end, word_prob, window_prob,
+                          words[i].start, words[i].end, at_edge, llr)
+    return AlignResult(round(start, 3), round(end, 3), word_prob, window_prob, ok,
+                       reason, f"{how}:{variant}", llr)
 
 
 def align_hit(aligner: _Aligner, reader: WavReader, words: list[Word], i: int) -> AlignResult | None:

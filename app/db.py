@@ -325,14 +325,20 @@ class Database:
         for treff som fortsatt finnes (samme start-tid + ord). Treff som ble
         beholdt får også samme id."""
         with self.tx() as c:
-            old = {
-                hit_key(r["start"], r["word"]): (r["id"], r["enabled"])
-                for r in c.execute("SELECT id, start, word, enabled FROM hits WHERE program_id=?",
-                                   (pid,)).fetchall()
-            }
+            # Gjenkjenn «samme» treff på ord + omtrent samme tid. Toleransen trengs
+            # fordi finjustering av tidskoder kan flytte starten noen tideler.
+            old = [dict(r) for r in c.execute(
+                "SELECT id, start, word, enabled FROM hits WHERE program_id=?", (pid,)).fetchall()]
             c.execute("DELETE FROM hits WHERE program_id=?", (pid,))
             for h in hits:
-                prev = old.pop(hit_key(h["start"], h.get("word", "")), None)
+                word = (h.get("word") or "").strip().lower()
+                cands = [r for r in old if (r["word"] or "").strip().lower() == word
+                         and abs(r["start"] - float(h["start"])) <= 0.6]
+                prev = None
+                if cands:
+                    best = min(cands, key=lambda r: abs(r["start"] - float(h["start"])))
+                    old.remove(best)
+                    prev = (best["id"], best["enabled"])
                 hit_id, enabled = prev if prev else (None, 1)
                 c.execute(
                     'INSERT INTO hits(id, program_id, word, norm, rule, start, "end", p, segment, '

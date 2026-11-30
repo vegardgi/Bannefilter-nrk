@@ -23,7 +23,6 @@ const state = {
   words: [],
   recordings: [],
   pollTimer: null,
-  videoVersion: null, // brukes for å laste videoen på nytt etter ombygging
 };
 
 // ---------- hjelpere ----------
@@ -112,7 +111,6 @@ async function openProgram(p) {
   stopPreview();
   state.program = p;
   state.hits = [];
-  state.videoVersion = null;
   showError("");
   renderProgress();
   renderProgram();
@@ -157,7 +155,6 @@ async function onProgramSettled(p, fresh) {
     return;
   }
   showError("");
-  if (!fresh) state.videoVersion = Date.now(); // lydsporet kan være bygd på nytt
   try {
     state.hits = await api(`/api/programs/${encodeURIComponent(p.id)}/hits`);
   } catch (e) {
@@ -207,8 +204,7 @@ function renderProgram() {
 
   const v = $("video");
   if (p.video_url && p.status === "ready") {
-    const base = p.video_url;
-    const want = state.videoVersion ? base + (base.includes("?") ? "&" : "?") + "v=" + state.videoVersion : base;
+    const want = p.video_url; // backend legger selv på ?v=<mtime>, som endres ved ombygging
     if (v.dataset.base !== want) {
       const t = v.dataset.pid === p.id ? v.currentTime : 0;
       const wasPlaying = !v.paused;
@@ -270,7 +266,13 @@ function playPreview(hit, censored, btn) {
 function highlight(context, word) {
   const out = document.createDocumentFragment();
   if (!context) return out;
-  const i = word ? context.toLowerCase().indexOf(word.toLowerCase()) : -1;
+  let i = -1;
+  if (word) {
+    // utdraget er sentrert rundt treffet: velg forekomsten nærmest midten
+    const lc = context.toLowerCase(), w = word.toLowerCase(), mid = context.length / 2;
+    for (let k = lc.indexOf(w); k >= 0; k = lc.indexOf(w, k + 1))
+      if (i < 0 || Math.abs(k + w.length / 2 - mid) < Math.abs(i + w.length / 2 - mid)) i = k;
+  }
   if (i < 0) { out.append(context); return out; }
   out.append(context.slice(0, i), el("mark", { text: context.slice(i, i + word.length) }), context.slice(i + word.length));
   return out;
@@ -555,13 +557,13 @@ async function loadRecordings() {
     ...state.recordings.map((r) =>
       el("li", { class: "rec" },
         el("span", { class: "n", text: r.name }),
-        el("span", { class: "muted small", text: r.duration_s ? fmtTime(r.duration_s) + (r.duration_s < 10 ? " s" : "") : "" }),
+        el("span", { class: "muted small", text: r.duration_s ? (r.duration_s < 10 ? r.duration_s.toFixed(1).replace(".", ",") + " s" : fmtTime(r.duration_s)) : "" }),
         el("audio", { controls: true, preload: "none", src: r.url }),
         el("button", {
           class: "btn small danger", type: "button", text: "Slett", "aria-label": `Slett opptaket ${r.name}`,
           onclick: async () => {
             if (!confirm(`Slette opptaket «${r.name}»?`)) return;
-            try { await api(`/api/recordings/${r.id}`, { method: "DELETE" }); await loadRecordings(); await loadWords(); }
+            try { await api(`/api/recordings/${r.id}`, { method: "DELETE" }); await loadRecordings(); await wordChanged(); }
             catch (e) { toast(e.message); }
           },
         })
