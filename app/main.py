@@ -1,0 +1,376 @@
+"""FastAPI-app for Bannefilter for NRK TV.
+
+Start: uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+Datamappe: miljøvariabel BANNEFILTER_DATA (standard ./data).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal, Mapping
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.background import BackgroundTask
+
+from .db import MATCH_TYPES, REPLACEMENTS, Database
+from .jobs import (JobRunner, Modules, is_nrk_error, program_dir, recording_path, resolve_replacement,
+                   words_index)
+
+log = logging.getLogger("bannefilter")
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+def default_data_dir() -> Path:
+    return Path(os.environ.get("BANNEFILTER_DATA", "./data")).expanduser().resolve()
+
+
+# ------------------------------------------------------------------ modeller
+class ProgramIn(BaseModel):
+    url: str
+
+
+class HitPatch(BaseModel):
+    enabled: bool
+
+
+class WordIn(BaseModel):
+    word: str
+    match: Literal["stem", "exact", "allow"] = "stem"
+    replacement: Literal["beep", "silence", "recording"] = "beep"
+    recording_id: int | None = None
+    enabled: bool = True
+
+
+class WordPatch(BaseModel):
+    word: str | None = None
+    match: Literal["stem", "exact", "allow"] | None = None
+    replacement: Literal["beep", "silence", "recording"] | None = None
+    recording_id: int | None = None
+    enabled: bool | None = None
+
+
+def create_app(data_dir: Path | str | None = None,
+               modules: Mapping[str, Any] | None = None,
+               start_worker: bool = True) -> FastAPI:
+    """Lager appen. `modules` kan overstyre nrk/transcribe/matcher/audio (tester)."""
+    mods = Modules(modules)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if not logging.getLogger().handlers:
+            logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
+        ddir = Path(data_dir).resolve() if data_dir else default_data_dir()
+        (ddir / "programs").mkdir(parents=True, exist_ok=True)
+        (ddir / "recordings").mkdir(parents=True, exist_ok=True)
+        db = Database(ddir / "bannefilter.db")
+        _seed_wordlist(db, mods)
+        runner = JobRunner(db, ddir, mods)
+        app.state.data_dir, app.state.db, app.state.runner, app.state.mods = ddir, db, runner, mods
+        if start_worker:
+            runner.start()
+        log.info("Bannefilter klar. Datamappe: %s", ddir)
+        try:
+            yield
+        finally:
+            runner.stop(timeout=2.0)
+            db.close()
+
+    app = FastAPI(title="Bannefilter for NRK TV", lifespan=lifespan)
+
+    # ----------------------------------------------------------- hjelpere
+    def st(request: Request) -> tuple[Database, JobRunner, Path]:
+        s = request.app.state
+        return s.db, s.runner, s.data_dir
+
+    def program_out(p: dict, ddir: Path) -> dict:
+        video = program_dir(ddir, p["id"]) / "video.mp4"
+        video_url = None
+        if video.exists():
+            video_url = f"/media/{p['id']}/video.mp4?v={int(video.stat().st_mtime)}"
+        return {
+            "id": p["id"], "url": p["url"], "title": p["title"], "duration_s": p["duration_s"],
+            "status": p["status"], "progress": round(float(p["progress"] or 0), 4),
+            "error": p["error"], "dirty": p["dirty"],
+            "hits_total": p.get("hits_total", 0), "hits_enabled": p.get("hits_enabled", 0),
+            "video_url": video_url, "created_at": p["created_at"],
+        }
+
+    def hit_out(h: dict, idx: Mapping[str, dict], ddir: Path) -> dict:
+        r = resolve_replacement(h, idx, ddir)
+        return {
+            "id": h["id"], "program_id": h["program_id"], "word": h["word"], "rule": h["rule"],
+            "start": h["start"], "end": h["end"], "enabled": h["enabled"], "context": h["context"],
+            "replacement": r["replacement"], "recording_id": r["recording_id"],
+        }
+
+    def word_out(w: dict) -> dict:
+        return {k: w[k] for k in ("id", "word", "match", "replacement", "recording_id", "enabled")}
+
+    def recording_out(r: dict) -> dict:
+        return {"id": r["id"], "name": r["name"], "duration_s": r["duration_s"],
+                "url": f"/media/recordings/{r['id']}.wav"}
+
+    def get_program_or_404(db: Database, pid: str) -> dict:
+        p = db.get_program(pid)
+        if not p:
+            raise HTTPException(404, "Fant ikke programmet.")
+        return p
+
+    def validate_word(db: Database, replacement: str | None, recording_id: int | None) -> None:
+        if replacement == "recording":
+            if recording_id is None:
+                raise HTTPException(400, "Velg et opptak når erstatningen er «eget opptak».")
+            if not db.get_recording(recording_id):
+                raise HTTPException(400, "Fant ikke opptaket.")
+
+    # ----------------------------------------------------------- programmer
+    @app.post("/api/programs")
+    def create_program(body: ProgramIn, request: Request) -> dict:
+        db, runner, ddir = st(request)
+        url = body.url.strip()
+        if not url:
+            raise HTTPException(400, "Lim inn en lenke til et program på NRK TV.")
+        try:
+            pid = request.app.state.mods.nrk.resolve_program_id(url)
+        except Exception as e:
+            if is_nrk_error(e):
+                raise HTTPException(400, str(e))
+            log.exception("resolve_program_id feilet")
+            raise HTTPException(400, "Fant ikke noe NRK TV-program i lenken.")
+        p = db.get_program(pid)
+        if p is None:
+            p = db.add_program(pid, url)
+            runner.enqueue(pid, "process")
+        elif p["status"] == "error" and not runner.is_active(pid):
+            # Nytt forsøk på et program som feilet; fullført arbeid gjenbrukes.
+            db.update_program(pid, status="queued", progress=0, error=None, url=url)
+            runner.enqueue(pid, "process")
+            p = db.get_program(pid)
+        return program_out(p, ddir)
+
+    @app.get("/api/programs")
+    def list_programs(request: Request) -> list[dict]:
+        db, _, ddir = st(request)
+        return [program_out(p, ddir) for p in db.list_programs()]
+
+    @app.get("/api/programs/{pid}")
+    def get_program(pid: str, request: Request) -> dict:
+        db, _, ddir = st(request)
+        return program_out(get_program_or_404(db, pid), ddir)
+
+    @app.delete("/api/programs/{pid}")
+    def delete_program(pid: str, request: Request) -> dict:
+        db, _, ddir = st(request)
+        get_program_or_404(db, pid)
+        db.delete_program(pid)
+        # En eventuell pågående jobb oppdager slettingen ved neste steg og rydder selv.
+        shutil.rmtree(program_dir(ddir, pid), ignore_errors=True)
+        return {"ok": True}
+
+    @app.post("/api/programs/{pid}/rebuild")
+    def rebuild_program(pid: str, request: Request) -> dict:
+        db, runner, ddir = st(request)
+        p = get_program_or_404(db, pid)
+        if not runner.is_active(pid):
+            db.update_program(pid, status="queued", error=None,
+                              progress=0.9 if db.has_transcript(pid) else 0)
+        runner.enqueue(pid, "rebuild")
+        return program_out(db.get_program(pid) or p, ddir)
+
+    # ----------------------------------------------------------- treff
+    @app.get("/api/programs/{pid}/hits")
+    def list_hits(pid: str, request: Request) -> list[dict]:
+        db, _, ddir = st(request)
+        get_program_or_404(db, pid)
+        idx = words_index(db.list_words())
+        return [hit_out(h, idx, ddir) for h in db.list_hits(pid)]
+
+    @app.patch("/api/hits/{hit_id}")
+    def patch_hit(hit_id: int, body: HitPatch, request: Request) -> dict:
+        db, _, ddir = st(request)
+        h = db.set_hit_enabled(hit_id, body.enabled)
+        if not h:
+            raise HTTPException(404, "Fant ikke treffet.")
+        idx = words_index(db.list_words())
+        return hit_out(h, idx, ddir)
+
+    @app.get("/api/programs/{pid}/hits/{hit_id}/preview")
+    def preview_hit(pid: str, hit_id: int, request: Request, censored: int = 1) -> FileResponse:
+        db, _, ddir = st(request)
+        h = db.get_hit(hit_id)
+        if not h or h["program_id"] != pid:
+            raise HTTPException(404, "Fant ikke treffet.")
+        source = program_dir(ddir, pid) / "source.mp4"
+        if not source.exists():
+            raise HTTPException(409, "Originalvideoen er ikke lastet ned ennå.")
+        idx = words_index(db.list_words())
+        r = resolve_replacement(h, idx, ddir)
+        hit = {"start": h["start"], "end": h["end"], "replacement": r["replacement"],
+               "recording_path": r["recording_path"]}
+        fd, tmp = tempfile.mkstemp(suffix=".wav", prefix="preview-")
+        os.close(fd)
+        try:
+            request.app.state.mods.audio.render_preview(source, hit, Path(tmp), censored=bool(censored))
+        except Exception as e:
+            os.unlink(tmp)
+            log.exception("Forhåndsvisning feilet")
+            raise HTTPException(500, f"Klarte ikke å lage lydprøve: {e}")
+        return FileResponse(tmp, media_type="audio/wav",
+                            background=BackgroundTask(os.unlink, tmp),
+                            headers={"Cache-Control": "no-store"})
+
+    # ----------------------------------------------------------- ordliste
+    @app.get("/api/wordlist")
+    def list_words(request: Request) -> list[dict]:
+        db, _, _ = st(request)
+        return [word_out(w) for w in db.list_words()]
+
+    @app.post("/api/wordlist")
+    def add_word(body: WordIn, request: Request) -> dict:
+        db, _, _ = st(request)
+        word = body.word.strip()
+        if not word:
+            raise HTTPException(400, "Ordet kan ikke være tomt.")
+        validate_word(db, body.replacement, body.recording_id)
+        if db.find_word(word):
+            raise HTTPException(409, f"«{word}» står allerede i ordlisten.")
+        w = db.add_word(word, body.match, body.replacement,
+                        body.recording_id if body.replacement == "recording" else None, body.enabled)
+        db.mark_all_dirty()
+        return word_out(w)
+
+    @app.patch("/api/wordlist/{word_id}")
+    def patch_word(word_id: int, body: WordPatch, request: Request) -> dict:
+        db, _, _ = st(request)
+        cur = db.get_word(word_id)
+        if not cur:
+            raise HTTPException(404, "Fant ikke ordet.")
+        fields = body.model_dump(exclude_unset=True)
+        if "word" in fields:
+            fields["word"] = (fields["word"] or "").strip()
+            if not fields["word"]:
+                raise HTTPException(400, "Ordet kan ikke være tomt.")
+            other = db.find_word(fields["word"])
+            if other and other["id"] != word_id:
+                raise HTTPException(409, f"«{fields['word']}» står allerede i ordlisten.")
+        for k in ("match", "replacement", "enabled"):
+            if k in fields and fields[k] is None:
+                del fields[k]
+        replacement = fields.get("replacement", cur["replacement"])
+        rec_id = fields.get("recording_id", cur["recording_id"])
+        validate_word(db, replacement, rec_id)
+        if replacement != "recording":
+            fields["recording_id"] = None
+        w = db.update_word(word_id, **fields)
+        db.mark_all_dirty()
+        return word_out(w)
+
+    @app.delete("/api/wordlist/{word_id}")
+    def delete_word(word_id: int, request: Request) -> dict:
+        db, _, _ = st(request)
+        if not db.delete_word(word_id):
+            raise HTTPException(404, "Fant ikke ordet.")
+        db.mark_all_dirty()
+        return {"ok": True}
+
+    # ----------------------------------------------------------- opptak
+    @app.get("/api/recordings")
+    def list_recordings(request: Request) -> list[dict]:
+        db, _, _ = st(request)
+        return [recording_out(r) for r in db.list_recordings()]
+
+    @app.post("/api/recordings")
+    def add_recording(request: Request, file: UploadFile = File(...), name: str = Form("")) -> dict:
+        db, _, ddir = st(request)
+        name = name.strip() or "Opptak"
+        rec_id = db.add_recording(name)
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in (".webm", ".mp4", ".m4a", ".ogg", ".wav", ".mp3", ".aac", ".caf"):
+            suffix = ".webm" if "webm" in (file.content_type or "") else ".mp4"
+        rec_dir = ddir / "recordings"
+        upload = rec_dir / f"{rec_id}.upload{suffix}"
+        out = recording_path(ddir, rec_id)
+        try:
+            with open(upload, "wb") as f:
+                shutil.copyfileobj(file.file, f)
+            if upload.stat().st_size == 0:
+                raise ValueError("tom fil")
+            duration = request.app.state.mods.audio.trim_recording(upload, out)
+        except Exception as e:
+            log.exception("Kunne ikke behandle opptak")
+            db.delete_recording(rec_id)
+            out.unlink(missing_ok=True)
+            raise HTTPException(400, f"Klarte ikke å lese opptaket: {e}")
+        finally:
+            upload.unlink(missing_ok=True)
+        db.set_recording_duration(rec_id, duration)
+        return recording_out(db.get_recording(rec_id))
+
+    @app.delete("/api/recordings/{rec_id}")
+    def delete_recording(rec_id: int, request: Request) -> dict:
+        db, _, ddir = st(request)
+        used = any(w["recording_id"] == rec_id for w in db.list_words())
+        if not db.delete_recording(rec_id):
+            raise HTTPException(404, "Fant ikke opptaket.")
+        recording_path(ddir, rec_id).unlink(missing_ok=True)
+        if used:
+            db.mark_all_dirty()
+        return {"ok": True}
+
+    # ----------------------------------------------------------- media
+    @app.api_route("/media/recordings/{rec_id}.wav", methods=["GET", "HEAD"])
+    def recording_file(rec_id: int, request: Request) -> FileResponse:
+        _, _, ddir = st(request)
+        path = recording_path(ddir, rec_id)
+        if not path.exists():
+            raise HTTPException(404, "Fant ikke opptaket.")
+        return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "no-cache"})
+
+    @app.api_route("/media/{pid}/video.mp4", methods=["GET", "HEAD"])
+    def video_file(pid: str, request: Request) -> FileResponse:
+        _, _, ddir = st(request)
+        path = program_dir(ddir, pid) / "video.mp4"
+        if not path.exists():
+            raise HTTPException(404, "Videoen er ikke klar ennå.")
+        # FileResponse (Starlette ≥ 0.39) håndterer Range/206/Accept-Ranges/If-Range.
+        return FileResponse(path, media_type="video/mp4", filename=None,
+                            headers={"Cache-Control": "no-cache"})
+
+    # ----------------------------------------------------------- frontend
+    @app.get("/", include_in_schema=False)
+    def index() -> Any:
+        index_html = STATIC_DIR / "index.html"
+        if index_html.exists():
+            return FileResponse(index_html, media_type="text/html",
+                                headers={"Cache-Control": "no-cache"})
+        return HTMLResponse("<!doctype html><meta charset=utf-8><title>Bannefilter</title>"
+                            "<p>Frontend mangler (app/static/index.html).</p>")
+
+    app.mount("/static", StaticFiles(directory=STATIC_DIR, check_dir=False), name="static")
+    return app
+
+
+def _seed_wordlist(db: Database, mods: Modules) -> None:
+    """Fyller ordlisten fra matcher.DEFAULT_WORDLIST ved første oppstart."""
+    if db.get_meta("wordlist_seeded"):
+        return
+    try:
+        entries = list(mods.matcher.DEFAULT_WORDLIST)
+    except Exception:
+        log.warning("Kunne ikke laste standard-ordlisten; prøver igjen ved neste oppstart.",
+                    exc_info=True)
+        return
+    db.seed_words(entries)
+    db.set_meta("wordlist_seeded", "1")
+
+
+app = create_app()

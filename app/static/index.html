@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="nb">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bannefilter for NRK TV</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap">
+    <h1>Bannefilter <span>for NRK TV</span></h1>
+    <p class="lede">Lim inn en lenke til et program, så pipes banneordene ut av lydsporet.</p>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="card" id="sec-new" aria-labelledby="h-new">
+    <h2 id="h-new">Nytt program</h2>
+    <form id="form-new" class="row">
+      <label class="sr-only" for="url">NRK-lenke</label>
+      <input id="url" type="url" inputmode="url" placeholder="https://tv.nrk.no/program/MUHH69000118" autocomplete="off" required>
+      <button class="btn primary" type="submit" id="btn-go">Behandle</button>
+    </form>
+    <div id="progress" class="progress" hidden>
+      <div class="steps" id="steps"></div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="bar-fill"></i></div>
+      <p id="progress-text" class="muted"></p>
+    </div>
+    <div id="error" class="alert error" role="alert" hidden></div>
+  </section>
+
+  <section id="sec-program" hidden aria-labelledby="h-program">
+    <div class="card">
+      <div class="title-row">
+        <h2 id="h-program">Program</h2>
+        <span id="prog-meta" class="muted"></span>
+      </div>
+      <div id="dirty-banner" class="alert warn" hidden>
+        <span>Endringer er ikke bygget inn ennå</span>
+        <button class="btn" id="btn-rebuild" type="button">Bygg lydspor på nytt</button>
+      </div>
+      <div class="player-wrap">
+        <video id="video" controls playsinline preload="metadata" x-webkit-airplay="allow"></video>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="title-row">
+        <h2>Treff <span id="hit-count" class="badge"></span></h2>
+      </div>
+      <p id="hits-empty" class="muted" hidden>Ingen treff i dette programmet.</p>
+      <ul id="hits" class="hits"></ul>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="h-words">
+    <h2 id="h-words">Ordliste</h2>
+    <form id="form-word" class="word-add">
+      <input id="word-new" type="text" placeholder="Nytt ord" autocomplete="off" autocapitalize="off" required aria-label="Nytt ord">
+      <select id="word-match" aria-label="Matchtype"></select>
+      <select id="word-repl" aria-label="Erstatning"></select>
+      <select id="word-rec" aria-label="Opptak" hidden></select>
+      <button class="btn primary" type="submit">Legg til</button>
+    </form>
+    <p class="muted small">
+      <b>Stamme</b>: treffer også bøyninger og sammensetninger. <b>Eksakt</b>: kun nøyaktig dette ordet.
+      <b>Unntak</b>: ordet pipes aldri, selv om en stamme ellers ville truffet.
+    </p>
+    <ul id="words" class="words"></ul>
+  </section>
+
+  <section class="card" aria-labelledby="h-rec">
+    <h2 id="h-rec">Egne opptak</h2>
+    <p class="muted small">Ta opp et erstatningsord (f.eks. «fy flate») og bruk det i ordlisten i stedet for pip.</p>
+    <div id="rec-unsupported" class="alert warn" hidden></div>
+    <div id="rec-controls" class="rec-controls">
+      <button class="btn" id="rec-start" type="button">Start opptak</button>
+      <button class="btn danger" id="rec-stop" type="button" hidden>Stopp</button>
+      <span id="rec-timer" class="timer" hidden>0:00</span>
+    </div>
+    <form id="rec-save" class="row" hidden>
+      <audio id="rec-preview" controls></audio>
+      <input id="rec-name" type="text" placeholder="Navn på opptaket" required aria-label="Navn på opptaket">
+      <button class="btn primary" type="submit">Last opp</button>
+      <button class="btn" type="button" id="rec-discard">Forkast</button>
+    </form>
+    <ul id="recs" class="recs"></ul>
+  </section>
+
+  <section class="card" aria-labelledby="h-hist">
+    <h2 id="h-hist">Tidligere programmer</h2>
+    <p id="hist-empty" class="muted" hidden>Ingen programmer er behandlet ennå.</p>
+    <ul id="history" class="history"></ul>
+  </section>
+</main>
+
+<div id="toast" class="toast" role="status" hidden></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+# Programdata (videoer, database, opptak)
+data/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Whisper-modeller lastet ned lokalt
+models/
+*.bin
+*.safetensors
+
+.DS_Store

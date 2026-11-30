@@ -1,0 +1,326 @@
+"""Bakgrunnspipeline: hent → last ned → transkriber → match → bygg lyd + mux.
+
+Én arbeidertråd behandler én jobb om gangen fra en kø. Hvert steg hopper over
+arbeid som allerede er gjort (kildefil finnes, transkripsjon finnes), slik at
+jobber kan gjenopptas etter omstart.
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import os
+import queue
+import re
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from .db import Database
+
+log = logging.getLogger("bannefilter.jobs")
+
+# Andel av total fremdrift per steg (start, slutt).
+STAGES = {
+    "fetching": (0.0, 0.02),
+    "downloading": (0.02, 0.20),
+    "transcribing": (0.20, 0.90),
+    "matching": (0.90, 0.92),
+    "building": (0.92, 1.0),
+}
+
+
+class Modules:
+    """Lat import av pipeline-modulene. Kan overstyres (tester) med et oppslag
+    {navn: modul-lignende objekt}."""
+
+    NAMES = ("nrk", "transcribe", "matcher", "audio")
+
+    def __init__(self, overrides: Mapping[str, Any] | None = None):
+        self._overrides = dict(overrides or {})
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in self.NAMES:
+            raise AttributeError(name)
+        if name in self._overrides:
+            return self._overrides[name]
+        return importlib.import_module(f"app.{name}")
+
+
+class Cancelled(Exception):
+    pass
+
+
+def program_dir(data_dir: Path, pid: str) -> Path:
+    return Path(data_dir) / "programs" / pid
+
+
+def recording_path(data_dir: Path, rec_id: int) -> Path:
+    return Path(data_dir) / "recordings" / f"{rec_id}.wav"
+
+
+def word_key(word: str) -> str:
+    """Nøkkel for oppslag fra Hit.rule til ordliste-ord (tåler matcherens normalisering)."""
+    return re.sub(r"[^\w]", "", (word or "").lower())
+
+
+def resolve_replacement(hit: dict, words_by_name: Mapping[str, dict], data_dir: Path) -> dict:
+    """Erstatning for et treff, avledet av ordliste-ordet som traff (hit.rule)."""
+    word = words_by_name.get(word_key(hit.get("rule") or hit.get("word") or ""))
+    replacement = word["replacement"] if word else "beep"
+    rec_id = word["recording_id"] if word else None
+    rec_path = None
+    if replacement == "recording":
+        rec_path = recording_path(data_dir, rec_id) if rec_id is not None else None
+        if rec_path is None or not rec_path.exists():
+            replacement, rec_path = "beep", None
+    return {"replacement": replacement, "recording_id": rec_id if replacement == "recording" else None,
+            "recording_path": rec_path}
+
+
+def words_index(words: list[dict]) -> dict[str, dict]:
+    return {word_key(w["word"]): w for w in words}
+
+
+def is_nrk_error(e: BaseException) -> bool:
+    """NrkError gjenkjennes på klassenavn, slik at nrk-modulen kan importeres lat."""
+    return any(c.__name__ == "NrkError" for c in type(e).__mro__)
+
+
+class JobRunner:
+    def __init__(self, db: Database, data_dir: Path, modules: Modules | None = None):
+        self.db = db
+        self.data_dir = Path(data_dir)
+        self.m = modules or Modules()
+        self._q: queue.Queue[str | None] = queue.Queue()
+        self._pending: dict[str, str] = {}  # pid -> "process" | "rebuild"
+        self._lock = threading.Lock()
+        self._current: str | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+
+    # ------------------------------------------------------------ kø
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="bannefilter-worker", daemon=True)
+        self._thread.start()
+        # Programmer som sto midt i en jobb ved forrige avslutning legges i kø igjen.
+        for pid in self.db.busy_program_ids():
+            self.enqueue(pid, "process")
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        self._q.put(None)
+        if self._thread:
+            self._thread.join(timeout)
+
+    def enqueue(self, pid: str, kind: str = "process") -> None:
+        with self._lock:
+            prev = self._pending.get(pid)
+            if prev is not None:
+                if prev == "rebuild" and kind == "process":
+                    self._pending[pid] = "process"
+                return
+            self._pending[pid] = kind
+        self._q.put(pid)
+
+    def is_active(self, pid: str) -> bool:
+        with self._lock:
+            return pid == self._current or pid in self._pending
+
+    def wait_idle(self, timeout: float = 10.0) -> bool:
+        """Hjelper for tester: vent til køen er tom og ingen jobb kjører."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            with self._lock:
+                if not self._pending and self._current is None:
+                    return True
+            time.sleep(0.01)
+        return False
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            pid = self._q.get()
+            if pid is None:
+                break
+            with self._lock:
+                kind = self._pending.pop(pid, None)
+                if kind is None:
+                    continue
+                self._current = pid
+            try:
+                if kind == "rebuild":
+                    self.rebuild(pid)
+                else:
+                    self.process(pid)
+            except Exception:  # pragma: no cover - siste skanse
+                log.exception("Uventet feil i arbeider for %s", pid)
+            finally:
+                with self._lock:
+                    self._current = None
+
+    # ------------------------------------------------------ hjelpere
+    def _check(self, pid: str) -> dict:
+        p = self.db.get_program(pid)
+        if p is None:
+            raise Cancelled(pid)
+        return p
+
+    def _stage(self, pid: str, stage: str, frac: float = 0.0) -> None:
+        self._check(pid)
+        lo, hi = STAGES[stage]
+        self.db.update_program(pid, status=stage, progress=lo + (hi - lo) * frac, error=None)
+
+    def _progress_cb(self, pid: str, stage: str) -> Callable[[float], None]:
+        lo, hi = STAGES[stage]
+        state = {"t": 0.0, "v": -1.0}
+
+        def cb(frac: float) -> None:
+            try:
+                f = min(max(float(frac), 0.0), 1.0)
+            except (TypeError, ValueError):
+                return
+            now = time.monotonic()
+            if f < 1.0 and now - state["t"] < 0.5 and f - state["v"] < 0.01:
+                return
+            state["t"], state["v"] = now, f
+            self.db.update_program(pid, progress=lo + (hi - lo) * f)
+
+        return cb
+
+    def _fail(self, pid: str, msg: str, **extra: Any) -> None:
+        if self.db.get_program(pid) is not None:
+            self.db.update_program(pid, status="error", error=msg, **extra)
+        else:  # slettet underveis – rydd opp filer jobben kan ha laget
+            shutil.rmtree(program_dir(self.data_dir, pid), ignore_errors=True)
+
+    # ------------------------------------------------------ pipeline
+    def process(self, pid: str) -> None:
+        try:
+            self._process(pid)
+        except Cancelled:
+            log.info("Jobb for %s avbrutt (program slettet)", pid)
+            shutil.rmtree(program_dir(self.data_dir, pid), ignore_errors=True)
+        except Exception as e:
+            if is_nrk_error(e):  # str(e) er allerede en norsk melding til bruker
+                log.warning("NRK-feil for %s: %s", pid, e)
+                self._fail(pid, str(e))
+            else:
+                log.exception("Feil under behandling av %s", pid)
+                self._fail(pid, f"Noe gikk galt under behandlingen: {e}")
+
+    def _process(self, pid: str) -> None:
+        p = self._check(pid)
+        pdir = program_dir(self.data_dir, pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        source = pdir / "source.mp4"
+        wav = pdir / "audio16k.wav"
+
+        # 1) fetching
+        # Manifestet hentes alltid på nytt når kilden mangler (HLS-lenker kan utløpe).
+        self._stage(pid, "fetching")
+        if not source.exists() or not p.get("title"):
+            try:
+                manifest = self.m.nrk.fetch_manifest(pid)
+            except Exception:
+                if not source.exists():
+                    raise
+                manifest = {}  # kilden finnes allerede; tittel er kun pynt
+            if manifest:
+                self.db.update_program(
+                    pid,
+                    title=manifest.get("title") or p.get("title"),
+                    duration_s=manifest.get("duration_s") or p.get("duration_s"),
+                    hls_url=manifest.get("hls_url"),
+                )
+            p = self._check(pid)
+
+        # 2) downloading
+        self._stage(pid, "downloading")
+        if not source.exists():
+            tmp = pdir / "source.part.mp4"
+            tmp.unlink(missing_ok=True)
+            self.m.nrk.download_media(p["hls_url"], tmp, progress_cb=self._progress_cb(pid, "downloading"))
+            self._check(pid)
+            os.replace(tmp, source)
+        if not wav.exists() and not self.db.has_transcript(pid):
+            tmp = pdir / "audio16k.part.wav"
+            tmp.unlink(missing_ok=True)
+            self.m.nrk.extract_wav16k(source, tmp)
+            os.replace(tmp, wav)
+
+        # 3) transcribing
+        self._stage(pid, "transcribing")
+        if not self.db.has_transcript(pid):
+            transcript = self.m.transcribe.transcribe(wav, progress_cb=self._progress_cb(pid, "transcribing"))
+            self._check(pid)
+            self.db.save_transcript(pid, transcript)
+            if p.get("duration_s") is None and transcript.get("duration"):
+                self.db.update_program(pid, duration_s=float(transcript["duration"]))
+        # 16 kHz-filen trengs ikke lenger når transkripsjonen er lagret.
+        wav.unlink(missing_ok=True)
+
+        # 4+5) matching + building
+        self._match_and_build(pid, source)
+
+    def rebuild(self, pid: str) -> None:
+        """Match på nytt fra lagret transkripsjon og bygg lyd + mux. Ingen ny transkribering."""
+        p = self.db.get_program(pid)
+        if p is None:
+            return
+        source = program_dir(self.data_dir, pid) / "source.mp4"
+        if not self.db.has_transcript(pid) or not source.exists():
+            # Mangler grunnlag – kjør hele (gjenopptakbare) pipelinen.
+            self.process(pid)
+            return
+        try:
+            self._match_and_build(pid, source)
+        except Cancelled:
+            shutil.rmtree(program_dir(self.data_dir, pid), ignore_errors=True)
+        except Exception as e:
+            log.exception("Feil under ny bygging av %s", pid)
+            self._fail(pid, f"Klarte ikke å bygge lydsporet på nytt: {e}", dirty=True)
+
+    def _match_and_build(self, pid: str, source: Path) -> None:
+        pdir = program_dir(self.data_dir, pid)
+
+        # matching – dirty nullstilles her: endringer gjort etter dette tidspunktet
+        # er ikke med i bygget og skal gi dirty=true igjen.
+        self._stage(pid, "matching")
+        self.db.update_program(pid, dirty=False)
+        transcript = self.db.get_transcript(pid)
+        words = self.db.list_words()
+        wordlist = [{"word": w["word"], "match": w["match"]} for w in words if w["enabled"]]
+        found = self.m.matcher.find_hits(transcript, wordlist)
+        self._check(pid)
+        hits = self.db.replace_hits(pid, found)
+
+        # building
+        self._stage(pid, "building")
+        idx = words_index(words)
+        audio_hits = []
+        for h in hits:
+            if not h["enabled"]:
+                continue
+            r = resolve_replacement(h, idx, self.data_dir)
+            audio_hits.append({"start": h["start"], "end": h["end"],
+                               "replacement": r["replacement"], "recording_path": r["recording_path"]})
+        tmp_audio = pdir / "censored.part.m4a"
+        tmp_video = pdir / "video.part.mp4"
+        tmp_audio.unlink(missing_ok=True)
+        tmp_video.unlink(missing_ok=True)
+        try:
+            self.m.audio.build_censored_audio(source, tmp_audio, audio_hits)
+            self.db.update_program(pid, progress=0.97)
+            self.m.audio.mux(source, tmp_audio, tmp_video)
+            self._check(pid)
+            # Atomisk bytte: pågående avspilling holder det gamle inode-et åpent.
+            os.replace(tmp_video, pdir / "video.mp4")
+        finally:
+            tmp_audio.unlink(missing_ok=True)
+            tmp_video.unlink(missing_ok=True)
+        self.db.update_program(pid, status="ready", progress=1.0, error=None, built_at=time.time())
