@@ -316,7 +316,11 @@ class JobRunner:
                     os.replace(tmp, wav)
                 refined = self.m.align.refine_hits(wav, transcript, todo)
                 for h, r in zip(todo, refined):
-                    cache[key(h)] = {"start": r["start"], "end": r["end"],
+                    # Justerte grenser ligger tett på ordet (ofte litt sen start og
+                    # tidlig slutt), så legg på litt ekstra slakk.
+                    pad = 0.06 if r.get("aligned") else 0.0
+                    cache[key(h)] = {"start": round(max(0.0, r["start"] - pad), 3),
+                                     "end": round(r["end"] + pad, 3),
                                      "aligned": bool(r.get("aligned"))}
                 cache_file.write_text(json.dumps(cache))
             except Exception:

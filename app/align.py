@@ -54,7 +54,7 @@ FAR_MIN_WORD_PROB = 0.60
 FALLBACK_PRE = 0.05
 FALLBACK_POST = 0.25
 
-FailureRetry = 600.0  # s før vi prøver å laste modellen på nytt etter feil
+FAILURE_RETRY_S = 600.0  # s før vi prøver å laste modellen på nytt etter feil
 
 # ---------------------------------------------------------------------------
 # Tekst → tokens
@@ -331,7 +331,7 @@ def get_aligner() -> _Aligner | None:
     with _lock:
         if _aligner is not None:
             return _aligner
-        if _failed_at is not None and time.monotonic() - _failed_at < FailureRetry:
+        if _failed_at is not None and time.monotonic() - _failed_at < FAILURE_RETRY_S:
             return None
         name = os.environ.get(MODEL_ENV) or DEFAULT_MODEL
         try:
