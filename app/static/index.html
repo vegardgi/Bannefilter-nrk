@@ -38,11 +38,13 @@
       </div>
       <div id="dirty-banner" class="alert warn" hidden>
         <span>Endringer er ikke bygget inn ennå</span>
-        <button class="btn" id="btn-rebuild" type="button">Bygg lydspor på nytt</button>
+        <button class="btn" id="btn-rebuild" type="button">Bruk endringene</button>
       </div>
       <div class="player-wrap">
         <video id="video" controls playsinline preload="metadata" x-webkit-airplay="allow"></video>
       </div>
+      <p id="airplay-hint" class="muted small" hidden>For AirPlay til Apple TV: åpne appen via Mac-ens nettverksnavn
+        (f.eks. <code>http://min-mac.local:8000</code>), ikke <code>localhost</code> – Apple TV henter strømmen selv.</p>
     </div>
 
     <div class="card">

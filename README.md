@@ -1,9 +1,17 @@
 # Bannefilter for NRK TV
 
-Lim inn en lenke fra NRK TV, så laster serveren ned programmet, transkriberer det
-lokalt med Whisper, finner banneordene fra ordlisten og lager en ny versjon der de
-er dempet og erstattet med pip, stillhet eller ditt eget opptak. Videoen er urørt.
-Ferdige programmer kan spilles av i nettleseren eller sendes til Apple TV med AirPlay fra Safari.
+Lim inn en lenke fra NRK TV, så henter serveren lydsporet, transkriberer det lokalt med
+Whisper og finner banneordene fra ordlisten. Når du spiller av, strømmes programmet rett
+fra NRK gjennom serveren, og de få bitene (4,8 s) som inneholder banneord får lyden
+dempet og erstattet med pip, stillhet eller ditt eget opptak underveis. Videoen er urørt.
+Avspilling skjer i nettleseren (Safari anbefales) eller med AirPlay til Apple TV.
+
+**Ingenting av programmet lagres.** Video lagres aldri, og lydsporet ligger bare
+midlertidig på disk til transkriberingen er ferdig. Det som blir igjen er tekst:
+transkripsjonen og treffene (noen hundre kB), slik at du kan endre ordlisten uten å
+transkribere på nytt. Også dette slettes automatisk når programmet ikke er sett på
+7 dager (`BANNEFILTER_KEEP_DAYS`, `0` = aldri), og du kan slette det selv i listen.
+Avspilling krever derfor nett, akkurat som på tv.nrk.no.
 
 Alt kjører på din egen maskin. Ingen innlogging, ingen betalte tjenester.
 Programmer med DRM kan ikke behandles (du får beskjed).
@@ -24,17 +32,22 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 Åpne <http://localhost:8000> – eller `http://<mac-ens-navn>.local:8000` fra iPhone/iPad
-på samme nett. Første transkribering laster ned Whisper-modellen (ca. 6 GB for large) og en mindre
+på samme nett.
+
+**AirPlay:** Apple TV henter strømmen selv fra Mac-en, så åpne appen via Mac-ens
+nettverksnavn (`http://<mac-ens-navn>.local:8000`, se Systeminnstillinger → Generelt →
+Deling), ikke `localhost`. Opptak av egne ord gjøres derimot på `localhost` (se under). Første transkribering laster ned Whisper-modellen (ca. 6 GB for large) og en mindre
 modell for finjustering av tidskoder (ca. 1,2 GB).
 
 Opptak av egne erstatningsord krever mikrofontilgang, som nettlesere bare gir på
 `localhost` (eller https). Gjør derfor opptak i nettleseren på Mac-en selv.
 
-Data (database, nedlastede programmer, opptak) lagres i `./data`. Annen plassering:
+Data (database med ordliste, transkripsjoner og treff, samt dine opptak) lagres i `./data`. Annen plassering:
 `BANNEFILTER_DATA=/sti/til/mappe uv run uvicorn ...`
 
-Endrer du ordlisten eller slår av enkelttreff, trykker du «Bygg på nytt» – da brukes den
+Endrer du ordlisten eller slår av enkelttreff, trykker du «Bruk endringene» – da brukes den
 lagrede transkripsjonen, så det går på sekunder i stedet for å transkribere på nytt.
+(Nye banneord i ordlisten får finjustert tidskoden sin; da hentes lyden kort på nytt.)
 
 ## Modellvalg
 

@@ -4,15 +4,15 @@ const $ = (id) => document.getElementById(id);
 
 const STEPS = [
   ["fetching", "Henter info"],
-  ["downloading", "Laster ned"],
+  ["downloading", "Henter lyd"],
   ["transcribing", "Transkriberer"],
   ["matching", "Søker etter banneord"],
-  ["building", "Bygger lydspor"],
+  ["building", "Klargjør avspilling"],
   ["ready", "Ferdig"],
 ];
 const STATUS_LABEL = {
-  queued: "I kø", fetching: "Henter info", downloading: "Laster ned", transcribing: "Transkriberer",
-  matching: "Søker etter banneord", building: "Bygger lydspor", ready: "Ferdig", error: "Feil",
+  queued: "I kø", fetching: "Henter info", downloading: "Henter lyd", transcribing: "Transkriberer",
+  matching: "Søker etter banneord", building: "Klargjør avspilling", ready: "Ferdig", error: "Feil",
 };
 const MATCH_LABEL = { stem: "Stamme", exact: "Eksakt", allow: "Unntak" };
 const REPL_LABEL = { beep: "Pip", silence: "Stillhet", recording: "Eget opptak" };
@@ -210,11 +210,37 @@ function renderProgram() {
       const wasPlaying = !v.paused;
       v.dataset.base = want;
       v.dataset.pid = p.id;
-      v.src = want;
+      setVideoSrc(v, want);
       if (t > 0) v.addEventListener("loadedmetadata", () => { v.currentTime = t; if (wasPlaying) v.play().catch(() => {}); }, { once: true });
     }
   }
   renderHits();
+}
+
+// Strømmen er HLS. Safari (og AirPlay) spiller den direkte; andre nettlesere får hls.js.
+const HLS_JS = "https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js";
+let hlsLoader = null, hls = null;
+function loadHlsJs() {
+  if (!hlsLoader) {
+    hlsLoader = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = HLS_JS;
+      s.onload = () => resolve(window.Hls);
+      s.onerror = () => reject(new Error("Klarte ikke å laste avspilleren (hls.js)."));
+      document.head.append(s);
+    });
+  }
+  return hlsLoader;
+}
+function setVideoSrc(v, url) {
+  if (hls) { hls.destroy(); hls = null; }
+  if (v.canPlayType("application/vnd.apple.mpegurl")) { v.src = url; return; }
+  loadHlsJs().then((Hls) => {
+    if (!Hls || !Hls.isSupported()) { toast("Nettleseren kan ikke spille av strømmen. Bruk Safari."); return; }
+    hls = new Hls();
+    hls.loadSource(url);
+    hls.attachMedia(v);
+  }).catch((e) => toast(e.message));
 }
 
 function renderDirty() {
@@ -601,7 +627,7 @@ function renderHistory() {
               await api(`/api/programs/${encodeURIComponent(p.id)}`, { method: "DELETE" });
               if (state.program && state.program.id === p.id) {
                 stopPolling(); state.program = null; state.hits = [];
-                const v = $("video"); v.pause(); v.removeAttribute("src"); delete v.dataset.base; v.load();
+                const v = $("video"); v.pause(); if (hls) { hls.destroy(); hls = null; } v.removeAttribute("src"); delete v.dataset.base; v.load();
                 renderProgram(); renderProgress();
               }
               await loadHistory();
@@ -624,6 +650,7 @@ function init() {
   setupWordForm();
   setupRecording();
   $("video").addEventListener("play", stopPreview);
+if (["localhost", "127.0.0.1", "::1"].includes(location.hostname)) $("airplay-hint").hidden = false;
 
   Promise.all([loadRecordings(), loadWords(), loadHistory()]).then(async () => {
     // Gjenåpne sist åpnede program, eller et som fortsatt behandles

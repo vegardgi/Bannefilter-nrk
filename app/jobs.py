@@ -1,8 +1,11 @@
-"""Bakgrunnspipeline: hent → last ned → transkriber → match → bygg lyd + mux.
+"""Bakgrunnspipeline: hent info → last ned lyd → transkriber → match/finjuster → sensurplan.
 
-Én arbeidertråd behandler én jobb om gangen fra en kø. Hvert steg hopper over
-arbeid som allerede er gjort (kildefil finnes, transkripsjon finnes), slik at
-jobber kan gjenopptas etter omstart.
+Ingen video lagres: avspilling strømmes fra NRK via app.stream, som sensurerer
+bitene med banneord underveis. Lydsporet (16 kHz) ligger bare midlertidig på disk
+til transkripsjon og finjustering er ferdig.
+
+Én arbeidertråd behandler én jobb om gangen fra en kø. Transkripsjonen lagres,
+så ombygging (ny ordliste, av/på-valg) ikke krever ny transkribering.
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ class Modules:
     """Lat import av pipeline-modulene. Kan overstyres (tester) med et oppslag
     {navn: modul-lignende objekt}."""
 
-    NAMES = ("nrk", "transcribe", "matcher", "audio", "align")
+    NAMES = ("nrk", "transcribe", "matcher", "audio", "align", "stream")
 
     def __init__(self, overrides: Mapping[str, Any] | None = None):
         self._overrides = dict(overrides or {})
@@ -226,77 +229,75 @@ class JobRunner:
         p = self._check(pid)
         pdir = program_dir(self.data_dir, pid)
         pdir.mkdir(parents=True, exist_ok=True)
-        source = pdir / "source.mp4"
         wav = pdir / "audio16k.wav"
+        have_transcript = self.db.has_transcript(pid)
 
-        # 1) fetching
-        # Manifestet hentes alltid på nytt når kilden mangler (HLS-lenker kan utløpe).
+        # 1) fetching – manifestet hentes på nytt (HLS-lenker kan endre seg).
         self._stage(pid, "fetching")
-        if not source.exists() or not p.get("title"):
-            try:
-                manifest = self.m.nrk.fetch_manifest(pid)
-            except Exception:
-                if not source.exists():
-                    raise
-                manifest = {}  # kilden finnes allerede; tittel er kun pynt
-            if manifest:
-                self.db.update_program(
-                    pid,
-                    title=manifest.get("title") or p.get("title"),
-                    duration_s=manifest.get("duration_s") or p.get("duration_s"),
-                    hls_url=manifest.get("hls_url"),
-                )
+        if not have_transcript or not p.get("title"):
+            manifest = self.m.nrk.fetch_manifest(pid)
+            self.db.update_program(
+                pid,
+                title=manifest.get("title") or p.get("title"),
+                duration_s=manifest.get("duration_s") or p.get("duration_s"),
+                hls_url=manifest.get("hls_url"),
+            )
             p = self._check(pid)
 
-        # 2) downloading
+        # 2) downloading – kun lydsporet, som 16 kHz mono (video lagres aldri).
         self._stage(pid, "downloading")
-        if not source.exists():
-            tmp = pdir / "source.part.mp4"
-            tmp.unlink(missing_ok=True)
-            self.m.nrk.download_media(p["hls_url"], tmp, progress_cb=self._progress_cb(pid, "downloading"))
-            self._check(pid)
-            os.replace(tmp, source)
-        if not wav.exists() and not self.db.has_transcript(pid):
-            tmp = pdir / "audio16k.part.wav"
-            tmp.unlink(missing_ok=True)
-            self.m.nrk.extract_wav16k(source, tmp)
-            os.replace(tmp, wav)
+        if not have_transcript and not wav.exists():
+            self._download_audio(pid, p, wav, progress=True)
 
         # 3) transcribing
         self._stage(pid, "transcribing")
-        if not self.db.has_transcript(pid):
+        if not have_transcript:
             transcript = self.m.transcribe.transcribe(wav, progress_cb=self._progress_cb(pid, "transcribing"))
             self._check(pid)
             self.db.save_transcript(pid, transcript)
             if p.get("duration_s") is None and transcript.get("duration"):
                 self.db.update_program(pid, duration_s=float(transcript["duration"]))
-        # 16 kHz-filen beholdes: finjustering av tidskoder (forced alignment) trenger den.
 
         # 4+5) matching + building
-        self._match_and_build(pid, source)
+        self._match_and_build(pid)
+
+    def _download_audio(self, pid: str, p: dict, wav: Path, progress: bool = False) -> None:
+        tmp = wav.with_name("audio16k.part.wav")
+        tmp.unlink(missing_ok=True)
+        try:
+            self.m.nrk.download_audio16k(
+                p["hls_url"], tmp, duration_s=p.get("duration_s"),
+                progress_cb=self._progress_cb(pid, "downloading") if progress else None)
+            self._check(pid)
+            os.replace(tmp, wav)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def rebuild(self, pid: str) -> None:
-        """Match på nytt fra lagret transkripsjon og bygg lyd + mux. Ingen ny transkribering."""
+        """Match på nytt fra lagret transkripsjon og oppdater sensurplanen. Ingen ny transkribering."""
         p = self.db.get_program(pid)
         if p is None:
             return
-        source = program_dir(self.data_dir, pid) / "source.mp4"
-        if not self.db.has_transcript(pid) or not source.exists():
+        if not self.db.has_transcript(pid):
             # Mangler grunnlag – kjør hele (gjenopptakbare) pipelinen.
             self.process(pid)
             return
         try:
-            self._match_and_build(pid, source)
+            self._match_and_build(pid)
         except Cancelled:
             shutil.rmtree(program_dir(self.data_dir, pid), ignore_errors=True)
         except Exception as e:
-            log.exception("Feil under ny bygging av %s", pid)
-            self._fail(pid, f"Klarte ikke å bygge lydsporet på nytt: {e}", dirty=True)
+            if is_nrk_error(e):
+                self._fail(pid, str(e), dirty=True)
+            else:
+                log.exception("Feil under ny bygging av %s", pid)
+                self._fail(pid, f"Klarte ikke å bygge på nytt: {e}", dirty=True)
 
-    def _refine(self, pid: str, source: Path, transcript: dict, found: list[dict]) -> list[dict]:
+    def _refine(self, pid: str, transcript: dict, found: list[dict]) -> list[dict]:
         """Finjusterer tidskodene med forced alignment. Resultatet caches per treff
         (Whisper-start + ord), så ombygging ikke justerer de samme treffene på nytt
-        og treffene beholder stabile tider/id-er."""
+        og treffene beholder stabile tider/id-er. Lyden som trengs, hentes ved behov
+        og slettes etterpå."""
         if self.m.has_overrides and "align" not in self.m.overrides:
             return found  # tester med falske moduler
         pdir = program_dir(self.data_dir, pid)
@@ -311,9 +312,11 @@ class JobRunner:
             try:
                 wav = pdir / "audio16k.wav"
                 if not wav.exists():
-                    tmp = pdir / "audio16k.part.wav"
-                    self.m.nrk.extract_wav16k(source, tmp)
-                    os.replace(tmp, wav)
+                    self._stage(pid, "downloading")
+                    m = self.m.nrk.fetch_manifest(pid)  # strømadressen kan ha endret seg
+                    self.db.update_program(pid, hls_url=m["hls_url"])
+                    self._download_audio(pid, self._check(pid), wav)
+                    self._stage(pid, "matching")
                 refined = self.m.align.refine_hits(wav, transcript, todo)
                 for h, r in zip(todo, refined):
                     # Justerte grenser ligger tett på ordet (ofte litt sen start og
@@ -331,8 +334,9 @@ class JobRunner:
             out.append({**h, "start": c["start"], "end": c["end"]} if c else h)
         return out
 
-    def _match_and_build(self, pid: str, source: Path) -> None:
+    def _match_and_build(self, pid: str) -> None:
         pdir = program_dir(self.data_dir, pid)
+        pdir.mkdir(parents=True, exist_ok=True)
 
         # matching – dirty nullstilles her: endringer gjort etter dette tidspunktet
         # er ikke med i bygget og skal gi dirty=true igjen.
@@ -342,32 +346,26 @@ class JobRunner:
         words = self.db.list_words()
         wordlist = [{"word": w["word"], "match": w["match"]} for w in words if w["enabled"]]
         found = self.m.matcher.find_hits(transcript, wordlist)
-        found = self._refine(pid, source, transcript, found)
+        try:
+            found = self._refine(pid, transcript, found)
+        finally:
+            # Lyden trengs ikke lenger – ingenting av programmet blir liggende.
+            (pdir / "audio16k.wav").unlink(missing_ok=True)
         self._check(pid)
         hits = self.db.replace_hits(pid, found)
 
-        # building
+        # building – sensurplanen som strømmingen bruker (bare tider og valg, ingen lyd).
         self._stage(pid, "building")
         idx = words_index(words)
-        audio_hits = []
+        plan = []
         for h in hits:
             if not h["enabled"]:
                 continue
             r = resolve_replacement(h, idx, self.data_dir)
-            audio_hits.append({"start": h["start"], "end": h["end"],
-                               "replacement": r["replacement"], "recording_path": r["recording_path"]})
-        tmp_audio = pdir / "censored.part.m4a"
-        tmp_video = pdir / "video.part.mp4"
-        tmp_audio.unlink(missing_ok=True)
-        tmp_video.unlink(missing_ok=True)
-        try:
-            self.m.audio.build_censored_audio(source, tmp_audio, audio_hits)
-            self.db.update_program(pid, progress=0.97)
-            self.m.audio.mux(source, tmp_audio, tmp_video)
-            self._check(pid)
-            # Atomisk bytte: pågående avspilling holder det gamle inode-et åpent.
-            os.replace(tmp_video, pdir / "video.mp4")
-        finally:
-            tmp_audio.unlink(missing_ok=True)
-            tmp_video.unlink(missing_ok=True)
+            plan.append({"start": h["start"], "end": h["end"], "word": h["word"],
+                         "replacement": r["replacement"],
+                         "recording_path": str(r["recording_path"]) if r["recording_path"] else None})
+        tmp = pdir / "censor.part.json"
+        tmp.write_text(json.dumps({"hits": plan}))
+        os.replace(tmp, pdir / "censor.json")
         self.db.update_program(pid, status="ready", progress=1.0, error=None, built_at=time.time())

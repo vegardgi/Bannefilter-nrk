@@ -97,60 +97,29 @@ def _best_quality_url(url: str) -> str:
     return url
 
 
-def _best_program_map(hls_url: str) -> list[str]:
-    """Velg HLS-varianten med høyest oppløsning (video + tilhørende lyd)."""
+def download_audio16k(hls_url: str, out_wav: Path, duration_s: float | None = None,
+                      progress_cb=None) -> None:
+    """Henter kun lydsporet fra HLS-strømmen (laveste videovariant, minst trafikk)
+    og skriver 16 kHz mono WAV for transkribering. Ingen video lagres."""
+    from .stream import Source, StreamError
+    out_wav = Path(out_wav)
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
     try:
-        pr = subprocess.run(["ffprobe", "-v", "error", "-show_programs", "-of", "json", hls_url],
-                            capture_output=True, text=True, timeout=120)
-        best = None
-        for prog in json.loads(pr.stdout).get("programs", []):
-            streams = prog.get("streams", [])
-            h = max((st.get("height") or 0 for st in streams if st.get("codec_type") == "video"),
-                    default=0)
-            has_audio = any(st.get("codec_type") == "audio" for st in streams)
-            if h and has_audio and (best is None or h > best[0]):
-                best = (h, prog["program_id"])
-        if best:
-            return ["-map", f"0:p:{best[1]}:v:0", "-map", f"0:p:{best[1]}:a:0"]
-    except (ValueError, KeyError, subprocess.SubprocessError):
-        pass
-    return ["-map", "0:v:0", "-map", "0:a:0"]
-
-
-def download_media(hls_url: str, out_mp4: Path, progress_cb=None) -> None:
-    """Laster ned beste video + lyd fra HLS uten omkoding."""
-    out_mp4 = Path(out_mp4)
-    out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_mp4.with_suffix(".part.mp4")
-    total = 0.0
+        src = Source(hls_url)
+        url = src.variants[src.lowest()].url
+    except StreamError as e:
+        raise NrkError(f"Kunne ikke lese strømmen fra NRK: {e}") from e
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
-           "-i", hls_url, *_best_program_map(hls_url), "-c", "copy",
-           "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(tmp)]
+           "-i", url, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
+           "-c:a", "pcm_s16le", "-f", "wav", str(out_wav)]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if progress_cb:
-        try:
-            pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                 "-of", "csv=p=0", hls_url], capture_output=True, text=True, timeout=60)
-            total = float(pr.stdout.strip() or 0)
-        except (ValueError, subprocess.SubprocessError):
-            total = 0.0
     for line in p.stdout:
-        if progress_cb and total and line.startswith("out_time_us="):
+        if progress_cb and duration_s and line.startswith("out_time_us="):
             try:
-                progress_cb(min(1.0, int(line.split("=")[1]) / 1e6 / total))
+                progress_cb(min(1.0, int(line.split("=")[1]) / 1e6 / duration_s))
             except ValueError:
                 pass
     err = p.stderr.read()
     if p.wait() != 0:
-        tmp.unlink(missing_ok=True)
-        raise NrkError(f"Nedlasting feilet: {err.strip()[-300:]}")
-    tmp.replace(out_mp4)
-
-
-def extract_wav16k(src_media: Path, out_wav: Path) -> None:
-    """16 kHz mono WAV til transkribering."""
-    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src_media),
-                        "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out_wav)],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        raise NrkError(f"Kunne ikke hente ut lydsporet: {r.stderr.strip()[-300:]}")
+        out_wav.unlink(missing_ok=True)
+        raise NrkError(f"Nedlasting av lyd feilet: {err.strip()[-300:]}")

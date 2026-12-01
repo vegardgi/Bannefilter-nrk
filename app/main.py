@@ -6,16 +6,19 @@ Datamappe: miljøvariabel BANNEFILTER_DATA (standard ./data).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import tempfile
+import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
@@ -31,6 +34,19 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 def default_data_dir() -> Path:
     return Path(os.environ.get("BANNEFILTER_DATA", "./data")).expanduser().resolve()
+
+
+def keep_days() -> float:
+    """Programmer (transkripsjon + treff) slettes automatisk så mange dager etter at
+    de sist ble sett eller endret. 0 = aldri. Video/lyd lagres uansett ikke."""
+    try:
+        return float(os.environ.get("BANNEFILTER_KEEP_DAYS", "7"))
+    except ValueError:
+        return 7.0
+
+
+LEGACY_MEDIA = ("source.mp4", "video.mp4", "source.part.mp4", "video.part.mp4",
+                "censored.part.m4a", "audio16k.part.wav")
 
 
 # ------------------------------------------------------------------ modeller
@@ -75,12 +91,18 @@ def create_app(data_dir: Path | str | None = None,
         _seed_wordlist(db, mods)
         runner = JobRunner(db, ddir, mods)
         app.state.data_dir, app.state.db, app.state.runner, app.state.mods = ddir, db, runner, mods
+        app.state.streamer = mods.stream.Streamer()
+        stop = threading.Event()
         if start_worker:
+            cleanup(db, runner, ddir, app.state.streamer)
             runner.start()
+            threading.Thread(target=_cleanup_loop, args=(stop, db, runner, ddir, app.state.streamer),
+                             name="bannefilter-cleanup", daemon=True).start()
         log.info("Bannefilter klar. Datamappe: %s", ddir)
         try:
             yield
         finally:
+            stop.set()
             runner.stop(timeout=2.0)
             db.close()
 
@@ -92,10 +114,10 @@ def create_app(data_dir: Path | str | None = None,
         return s.db, s.runner, s.data_dir
 
     def program_out(p: dict, ddir: Path) -> dict:
-        video = program_dir(ddir, p["id"]) / "video.mp4"
+        plan = program_dir(ddir, p["id"]) / "censor.json"
         video_url = None
-        if video.exists():
-            video_url = f"/media/{p['id']}/video.mp4?v={int(video.stat().st_mtime)}"
+        if plan.exists():
+            video_url = f"/hls/{p['id']}/master.m3u8?v={plan.stat().st_mtime_ns // 1_000_000}"
         return {
             "id": p["id"], "url": p["url"], "title": p["title"], "duration_s": p["duration_s"],
             "status": p["status"], "progress": round(float(p["progress"] or 0), 4),
@@ -172,6 +194,7 @@ def create_app(data_dir: Path | str | None = None,
         db, _, ddir = st(request)
         get_program_or_404(db, pid)
         db.delete_program(pid)
+        request.app.state.streamer.forget(pid)
         # En eventuell pågående jobb oppdager slettingen ved neste steg og rydder selv.
         shutil.rmtree(program_dir(ddir, pid), ignore_errors=True)
         return {"ok": True}
@@ -209,9 +232,6 @@ def create_app(data_dir: Path | str | None = None,
         h = db.get_hit(hit_id)
         if not h or h["program_id"] != pid:
             raise HTTPException(404, "Fant ikke treffet.")
-        source = program_dir(ddir, pid) / "source.mp4"
-        if not source.exists():
-            raise HTTPException(409, "Originalvideoen er ikke lastet ned ennå.")
         idx = words_index(db.list_words())
         r = resolve_replacement(h, idx, ddir)
         hit = {"start": h["start"], "end": h["end"], "replacement": r["replacement"],
@@ -219,11 +239,15 @@ def create_app(data_dir: Path | str | None = None,
         fd, tmp = tempfile.mkstemp(suffix=".wav", prefix="preview-")
         os.close(fd)
         try:
-            request.app.state.mods.audio.render_preview(source, hit, Path(tmp), censored=bool(censored))
+            src = stream_source(request, pid)
+            request.app.state.mods.stream.render_preview(src, hit, Path(tmp), censored=bool(censored))
+        except HTTPException:
+            os.unlink(tmp)
+            raise
         except Exception as e:
             os.unlink(tmp)
             log.exception("Forhåndsvisning feilet")
-            raise HTTPException(500, f"Klarte ikke å lage lydprøve: {e}")
+            raise HTTPException(502, f"Klarte ikke å lage lydprøve: {e}")
         return FileResponse(tmp, media_type="audio/wav",
                             background=BackgroundTask(os.unlink, tmp),
                             headers={"Cache-Control": "no-store"})
@@ -335,15 +359,80 @@ def create_app(data_dir: Path | str | None = None,
             raise HTTPException(404, "Fant ikke opptaket.")
         return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "no-cache"})
 
-    @app.api_route("/media/{pid}/video.mp4", methods=["GET", "HEAD"])
-    def video_file(pid: str, request: Request) -> FileResponse:
+    # ----------------------------------------------------------- strømming (HLS)
+    def stream_source(request: Request, pid: str):
+        """NRK-kilden for et program. Henter ny strømadresse fra NRK hvis den gamle
+        ikke virker lenger."""
+        db, _, _ = st(request)
+        p = get_program_or_404(db, pid)
+        streamer, mods = request.app.state.streamer, request.app.state.mods
+
+        def fresh_url() -> str:
+            m = mods.nrk.fetch_manifest(pid)
+            db.update_program(pid, hls_url=m["hls_url"])
+            return m["hls_url"]
+
+        try:
+            try:
+                return streamer.source(pid, lambda: p.get("hls_url") or fresh_url())
+            except mods.stream.StreamError:
+                streamer.forget(pid)
+                return streamer.source(pid, fresh_url)
+        except Exception as e:
+            if is_nrk_error(e) or isinstance(e, mods.stream.StreamError):
+                raise HTTPException(502, str(e))
+            raise
+
+    def stream_plan(request: Request, pid: str):
+        db, _, ddir = st(request)
+        get_program_or_404(db, pid)
+        f = program_dir(ddir, pid) / "censor.json"
+        try:
+            version = str(f.stat().st_mtime_ns)
+        except OSError:
+            raise HTTPException(409, "Programmet er ikke ferdig behandlet ennå.")
+        streamer = request.app.state.streamer
+        plan = streamer.plan(pid)
+        if plan is None or plan.version != version:
+            plan = request.app.state.mods.stream.CensorPlan(json.loads(f.read_text())["hits"], version)
+            streamer.set_plan(pid, plan)
+        return plan
+
+    playlist_headers = {"Cache-Control": "no-cache"}
+
+    @app.get("/hls/{pid}/master.m3u8")
+    def hls_master(pid: str, request: Request) -> Response:
         _, _, ddir = st(request)
-        path = program_dir(ddir, pid) / "video.mp4"
-        if not path.exists():
-            raise HTTPException(404, "Videoen er ikke klar ennå.")
-        # FileResponse (Starlette ≥ 0.39) håndterer Range/206/Accept-Ranges/If-Range.
-        return FileResponse(path, media_type="video/mp4", filename=None,
-                            headers={"Cache-Control": "no-cache"})
+        stream_plan(request, pid)
+        src = stream_source(request, pid)
+        try:  # sist sett – brukes av automatisk sletting
+            (program_dir(ddir, pid) / "viewed").touch()
+        except OSError:
+            pass
+        return Response(src.master_playlist(), media_type="application/vnd.apple.mpegurl",
+                        headers=playlist_headers)
+
+    @app.get("/hls/{pid}/v{n}.m3u8")
+    def hls_media(pid: str, n: int, request: Request) -> Response:
+        src = stream_source(request, pid)
+        try:
+            text = src.media_playlist(n)
+        except request.app.state.mods.stream.StreamError as e:
+            raise HTTPException(404, str(e))
+        return Response(text, media_type="application/vnd.apple.mpegurl", headers=playlist_headers)
+
+    @app.get("/hls/{pid}/v{n}/{i}.ts")
+    def hls_segment(pid: str, n: int, i: int, request: Request) -> Response:
+        plan = stream_plan(request, pid)
+        src = stream_source(request, pid)
+        try:
+            data = request.app.state.streamer.segment(pid, src, n, i, plan)
+        except request.app.state.mods.stream.NotFound as e:
+            raise HTTPException(404, str(e))
+        except request.app.state.mods.stream.StreamError as e:
+            log.warning("Bit %s/%s/%s feilet: %s", pid, n, i, e)
+            raise HTTPException(502, str(e))
+        return Response(data, media_type="video/mp2t", headers={"Cache-Control": "no-cache"})
 
     # ----------------------------------------------------------- frontend
     @app.get("/", include_in_schema=False)
@@ -357,6 +446,44 @@ def create_app(data_dir: Path | str | None = None,
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR, check_dir=False), name="static")
     return app
+
+
+def cleanup(db: Database, runner: JobRunner, ddir: Path, streamer=None) -> None:
+    """Fjerner mediefiler fra eldre versjoner (video ble lagret før) og sletter
+    programmer som ikke er sett eller endret på BANNEFILTER_KEEP_DAYS dager."""
+    days = keep_days()
+    now = time.time()
+    for p in db.list_programs():
+        pid = p["id"]
+        if runner.is_active(pid):
+            continue
+        pdir = program_dir(ddir, pid)
+        for name in LEGACY_MEDIA:
+            (pdir / name).unlink(missing_ok=True)
+        if p["status"] in ("ready", "error"):
+            (pdir / "audio16k.wav").unlink(missing_ok=True)
+        if days <= 0:
+            continue
+        last = p.get("created_at") or 0
+        for f in ("viewed", "censor.json"):
+            try:
+                last = max(last, (pdir / f).stat().st_mtime)
+            except OSError:
+                pass
+        if now - last > days * 86400:
+            log.info("Sletter %s automatisk (ikke brukt på %.0f dager)", pid, days)
+            db.delete_program(pid)
+            if streamer is not None:
+                streamer.forget(pid)
+            shutil.rmtree(pdir, ignore_errors=True)
+
+
+def _cleanup_loop(stop: threading.Event, db, runner, ddir, streamer) -> None:
+    while not stop.wait(3600):
+        try:
+            cleanup(db, runner, ddir, streamer)
+        except Exception:
+            log.exception("Automatisk opprydding feilet")
 
 
 def _seed_wordlist(db: Database, mods: Modules) -> None:
