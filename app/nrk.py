@@ -237,8 +237,7 @@ class AudioDownload:
                 pass
 
     def _run(self) -> None:
-        cmd = ["ffmpeg", "-loglevel", "error", "-nostats", "-probesize", "64M",
-               "-analyzeduration", "30M", "-f", "mpegts", "-i", "pipe:0",
+        cmd = ["ffmpeg", "-loglevel", "error", "-nostats", "-f", "mpegts", "-i", "pipe:0",
                "-map", f"0:a:{getattr(self, '_aac', 0)}", "-vn", "-ac", "1", "-ar", str(self.SR),
                "-f", "s16le", "pipe:1"]
         err = b""
