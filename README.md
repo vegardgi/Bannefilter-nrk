@@ -18,16 +18,22 @@ Programmer med DRM kan ikke behandles (du får beskjed).
 
 ## Installasjon (Mac)
 
+Krever macOS 14 eller nyere. uv henter selv riktig Python-versjon (3.13).
+
 ```sh
 brew install uv ffmpeg
-git clone <repo-url> bannefilter-nrk
-cd bannefilter-nrk
+git clone https://github.com/vegardgi/bannefilter-nrk.git ~/bannefilter-nrk
+cd ~/bannefilter-nrk
+git checkout claude/adoring-gates-nml0sf
 uv sync
 ```
 
 ## Start
 
+Kjør alltid fra prosjektmappen:
+
 ```sh
+cd ~/bannefilter-nrk
 uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 

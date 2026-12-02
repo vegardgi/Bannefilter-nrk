@@ -3,7 +3,7 @@ name = "bannefilter-nrk"
 version = "0.1.0"
 description = "Demper banneord i programmer fra NRK TV – lokalt, med Whisper og ffmpeg."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "fastapi>=0.115",
     "starlette>=0.39",          # FileResponse med Range-støtte (206)
