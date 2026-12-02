@@ -4,6 +4,7 @@ Ingen nettverk: `file://`-URL-er mot en liten syntetisk HLS-strøm (se hls_util.
 
 from __future__ import annotations
 
+import subprocess
 import wave
 
 import numpy as np
@@ -427,3 +428,31 @@ def test_censor_segment_without_audio_returns_input_untouched(hls, tmp_path):
                        input=hls.segs[1][2], capture_output=True, check=True)
     plan = CensorPlan([{"start": 5.0, "end": 5.4, "replacement": "beep"}], "t")
     assert censor_segment([r.stdout], 0, plan, hls.base) == r.stdout
+
+
+# --- Programmer med Dolby Digital (AC-3) i tillegg til AAC ----------------------
+
+def _ts_with_ac3(tmp_path):
+    out = tmp_path / "ac3.ts"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                    "-t", "2", "-map", "0:v", "-map", "1:a", "-map", "1:a",
+                    "-c:v", "libx264", "-c:a:0", "aac", "-c:a:1", "ac3", "-f", "mpegts", str(out)],
+                   check=True)
+    return out.read_bytes()
+
+
+def test_strip_extra_audio_keeps_video_and_aac_only(tmp_path):
+    from app import stream
+    ts = _ts_with_ac3(tmp_path)
+    assert stream.audio_streams(ts) == ["aac", "ac3"]
+    assert stream.aac_index(ts) == 0
+    out = stream.strip_extra_audio(ts, 0)
+    assert stream.audio_streams(out) == ["aac"]
+    assert stream._audio_pts(out) == stream._audio_pts(ts, 0)
+
+
+def test_master_playlist_drops_dolby_codecs():
+    from app import stream
+    inf = '#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="avc1.640028,ac-3,mp4a.40.2",RESOLUTION=2x2'
+    assert stream._only_aac_codecs(inf) == '#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=2x2'

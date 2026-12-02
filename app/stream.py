@@ -116,6 +116,7 @@ class Variant:
     def __init__(self, url: str, inf: str, bandwidth: int, height: int):
         self.url, self.inf, self.bandwidth, self.height = url, inf, bandwidth, height
         self.segments: list[tuple[str, float, float]] | None = None  # (url, start, dur)
+        self.audio_codecs: list[str] | None = None   # lydspor i bitene, f.eks. ["aac", "ac3"]
         self.header: list[str] = []
 
 
@@ -179,7 +180,7 @@ class Source:
     def master_playlist(self) -> str:
         out = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"]
         for n, v in sorted(enumerate(self.variants), key=lambda x: -x[1].bandwidth):
-            out += [v.inf, f"v{n}.m3u8"]
+            out += [_only_aac_codecs(v.inf), f"v{n}.m3u8"]
         return "\n".join(out) + "\n"
 
     def media_playlist(self, n: int, safe_until: float | None = None) -> str:
@@ -206,19 +207,42 @@ class Source:
         if self._audio_base is None:
             v = self.variant(n)
             data = seg0 if seg0 is not None else fetch(v.segments[0][0])
-            pts = _audio_pts(data)
+            pts = _audio_pts(data, aac_index(data))
             self._audio_base = pts[0] / TS_CLOCK if pts else 0.0
         return self._audio_base
 
 
-def _audio_pts(ts: bytes) -> list[int]:
-    out = _run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+def audio_streams(ts: bytes) -> list[str]:
+    """Kodeknavn for lydsporene i en TS-bit, i rekkefølge (a:0, a:1, …)."""
+    out = _run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                "stream=codec_name", "-of", "json", "-i", "pipe:0"], ts)
+    import json
+    return [st.get("codec_name", "") for st in json.loads(out or b"{}").get("streams", [])]
+
+
+def aac_index(ts: bytes) -> int:
+    """Indeksen (blant lydsporene) til AAC-sporet. Noen NRK-programmer har i tillegg
+    Dolby Digital (AC-3), som nettlesere ikke kan spille."""
+    codecs = audio_streams(ts)
+    return codecs.index("aac") if "aac" in codecs else 0
+
+
+def _only_aac_codecs(inf: str) -> str:
+    """Tar Dolby-kodeker ut av CODECS (vi sender bare AAC-sporet videre)."""
+    def fix(m):
+        codecs = [c for c in m.group(1).split(",") if c.strip().lower() not in ("ac-3", "ec-3")]
+        return f'CODECS="{",".join(codecs)}"'
+    return re.sub(r'CODECS="([^"]*)"', fix, inf)
+
+
+def _audio_pts(ts: bytes, k: int = 0) -> list[int]:
+    out = _run(["ffprobe", "-v", "error", "-select_streams", f"a:{k}", "-show_entries",
                 "packet=pts", "-of", "csv=p=0", "-i", "pipe:0"], ts)
     return [int(x.strip(",")) for x in out.decode().split() if x.strip(",").lstrip("-").isdigit()]
 
 
-def _audio_params(ts: bytes) -> tuple[int, int]:
-    out = _run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+def _audio_params(ts: bytes, k: int = 0) -> tuple[int, int]:
+    out = _run(["ffprobe", "-v", "error", "-select_streams", f"a:{k}", "-show_entries",
                 "stream=sample_rate,channels", "-of", "csv=p=0", "-i", "pipe:0"], ts)
     sr, ch = out.decode().strip().split("\n")[0].split(",")[:2]
     return int(sr), int(ch)
@@ -284,18 +308,28 @@ def _adts_frames(data: bytes) -> list[bytes]:
     return frames
 
 
+def strip_extra_audio(ts: bytes, k: int = 0) -> bytes:
+    """Beholder bare video + AAC-sporet (uten omkoding, samme tidsstempler og PID-er
+    som sensurerte biter), så alle biter har samme spor og nettlesere kan spille dem."""
+    return _run(["ffmpeg", "-v", "error", "-copyts", "-f", "mpegts", "-i", "pipe:0",
+                 "-map", "0:v:0?", "-map", f"0:a:{k}?", "-c", "copy",
+                 "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-mpegts_copyts", "1",
+                 "-streamid", "0:256", "-streamid", "1:257", "pipe:1"], ts)
+
+
 def censor_segment(segs: list[bytes], idx: int, plan: CensorPlan, base: float,
-                   recordings_cache: dict | None = None) -> bytes:
+                   recordings_cache: dict | None = None, aac: int | None = None) -> bytes:
     """segs: påfølgende TS-biter (vinduet), idx: hvilken av dem som skal returneres.
     base: PTS (s) som tilsvarer tid 0 i transkripsjonen."""
     target = segs[idx]
-    pts_first = _audio_pts(segs[0])
-    pts_target = _audio_pts(target)
+    k = aac_index(target) if aac is None else aac
+    pts_first = _audio_pts(segs[0], k)
+    pts_target = _audio_pts(target, k)
     if not pts_first or not pts_target:
         return target  # ingen lyd i biten
-    sr, ch = _audio_params(target)
+    sr, ch = _audio_params(target, k)
     window = b"".join(segs)
-    raw = _run(["ffmpeg", "-v", "error", "-f", "mpegts", "-i", "pipe:0", "-map", "0:a:0",
+    raw = _run(["ffmpeg", "-v", "error", "-f", "mpegts", "-i", "pipe:0", "-map", f"0:a:{k}",
                 "-f", "f32le", "-ar", str(sr), "-ac", str(ch), "pipe:1"], window)
     pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, ch).copy()
     if not len(pcm):
@@ -380,6 +414,26 @@ class Streamer:
             return self._plans.get(pid)
 
     # Biter --------------------------------------------------------------------
+    @staticmethod
+    def _probe_variant(v: "Variant", sample: bytes) -> None:
+        if v.audio_codecs is None:
+            v.audio_codecs = audio_streams(sample)
+
+    def _clean(self, url: str, v: "Variant") -> bytes:
+        """Urørt bit fra NRK. Har strømmen flere lydspor (f.eks. AC-3 i tillegg til AAC),
+        sendes bare video + AAC videre, så nettlesere kan spille den."""
+        data = self._raw(url)
+        self._probe_variant(v, data)
+        if v.audio_codecs in (["aac"], []):
+            return data
+        key = ("ren", url)
+        out = self.out_cache.get(key)
+        if out is None:
+            k = v.audio_codecs.index("aac") if "aac" in v.audio_codecs else 0
+            out = strip_extra_audio(data, k)
+            self.out_cache.put(key, out)
+        return out
+
     def _raw(self, url: str) -> bytes:
         data = self.raw_cache.get(url)
         if data is None:
@@ -437,7 +491,7 @@ class Streamer:
         if plan is not None and not plan.ready(start + dur):
             raise NotReady("Denne delen er ikke ferdig behandlet ennå")
         if plan is None or not plan.touches(start, start + dur):
-            return self._raw(url)
+            return self._clean(url, v)
         key = self._key(pid, n, i, v, plan)
         out = self.out_cache.get(key)
         if out is not None:
@@ -450,7 +504,9 @@ class Streamer:
                 lo, hi = max(0, i - 1), min(len(v.segments), i + 2)
                 segs = [self._raw(v.segments[k][0]) for k in range(lo, hi)]
                 base = src.audio_base(n, segs[0] if lo == 0 else None)
-                out = censor_segment(segs, i - lo, plan, base, self.recordings)
+                self._probe_variant(v, segs[i - lo])
+                out = censor_segment(segs, i - lo, plan, base, self.recordings,
+                                     aac=v.audio_codecs.index("aac") if "aac" in v.audio_codecs else 0)
                 self.out_cache.put(key, out)
         with self._lock:
             self._gen_locks.pop(key, None)

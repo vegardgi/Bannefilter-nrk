@@ -149,6 +149,12 @@ class AudioDownload:
             raise NrkError(f"Kunne ikke lese strømmen fra NRK: {e}") from e
         if not self._segments:
             raise NrkError("Strømmen fra NRK er tom")
+        try:  # noen programmer har også et Dolby-spor (AC-3); bruk AAC-sporet
+            from .stream import aac_index, fetch
+            self._first = fetch(self._segments[0], timeout=20)   # gjenbrukes i _feed
+            self._aac = aac_index(self._first)
+        except Exception:  # noqa: BLE001
+            self._aac = 0
         self.out_wav.parent.mkdir(parents=True, exist_ok=True)
         self._f = open(self.out_wav, "wb")
         self._f.write(self._header(int((self.expected_s + 120) * self.SR)))
@@ -189,6 +195,10 @@ class AudioDownload:
 
     def _fetch(self, url: str) -> bytes:
         from .stream import StreamError, fetch
+        first = getattr(self, "_first", None)
+        if first is not None and url == self._segments[0]:
+            self._first = None
+            return first
         for attempt in range(4):
             if self._stopped:
                 raise NrkError("avbrutt")
@@ -228,7 +238,8 @@ class AudioDownload:
 
     def _run(self) -> None:
         cmd = ["ffmpeg", "-loglevel", "error", "-nostats", "-f", "mpegts", "-i", "pipe:0",
-               "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(self.SR), "-f", "s16le", "pipe:1"]
+               "-map", f"0:a:{getattr(self, '_aac', 0)}", "-vn", "-ac", "1", "-ar", str(self.SR),
+               "-f", "s16le", "pipe:1"]
         err = b""
         t0 = time.monotonic()
         try:
