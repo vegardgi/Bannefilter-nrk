@@ -457,7 +457,14 @@ class JobRunner:
                          "recording_path": str(r["recording_path"]) if r["recording_path"] else None})
         if build is None:
             build = time.time_ns()
+        backend = None
+        if hasattr(self.m.transcribe, "backend"):
+            try:
+                backend = "Apple-GPU" if self.m.transcribe.backend() == "mlx" else "CPU"
+            except Exception:  # noqa: BLE001
+                backend = None
         doc = {"hits": plan, "build": build, "safe_until": safe_until, "rate": rate,
+               "backend": backend,
                "updated": time.time()}
         tmp = pdir / "censor.part.json"
         tmp.write_text(json.dumps(doc))

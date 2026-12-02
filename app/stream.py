@@ -30,6 +30,9 @@ from . import audio
 log = logging.getLogger(__name__)
 
 TS_CLOCK = 90000
+# Bitene kan være ~10 MB (1080p), og lydpakkene kan komme sent i fila; uten større
+# analysegrense finner ikke ffmpeg lydformatet («sample rate not set»).
+PROBE = ["-probesize", "64M", "-analyzeduration", "30M"]
 AAC_FRAME = 1024
 AAC_ENCODER_DELAY = 1024       # ffmpeg sin aac-koder legger inn 1024 samples forsinkelse
 AUDIO_BITRATE = "192k"
@@ -214,7 +217,7 @@ class Source:
 
 def audio_streams(ts: bytes) -> list[str]:
     """Kodeknavn for lydsporene i en TS-bit, i rekkefølge (a:0, a:1, …)."""
-    out = _run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+    out = _run(["ffprobe", "-v", "error", *PROBE, "-select_streams", "a", "-show_entries",
                 "stream=codec_name", "-of", "json", "-i", "pipe:0"], ts)
     import json
     return [st.get("codec_name", "") for st in json.loads(out or b"{}").get("streams", [])]
@@ -236,13 +239,13 @@ def _only_aac_codecs(inf: str) -> str:
 
 
 def _audio_pts(ts: bytes, k: int = 0) -> list[int]:
-    out = _run(["ffprobe", "-v", "error", "-select_streams", f"a:{k}", "-show_entries",
+    out = _run(["ffprobe", "-v", "error", *PROBE, "-select_streams", f"a:{k}", "-show_entries",
                 "packet=pts", "-of", "csv=p=0", "-i", "pipe:0"], ts)
     return [int(x.strip(",")) for x in out.decode().split() if x.strip(",").lstrip("-").isdigit()]
 
 
 def _audio_params(ts: bytes, k: int = 0) -> tuple[int, int]:
-    out = _run(["ffprobe", "-v", "error", "-select_streams", f"a:{k}", "-show_entries",
+    out = _run(["ffprobe", "-v", "error", *PROBE, "-select_streams", f"a:{k}", "-show_entries",
                 "stream=sample_rate,channels", "-of", "csv=p=0", "-i", "pipe:0"], ts)
     sr, ch = out.decode().strip().split("\n")[0].split(",")[:2]
     return int(sr), int(ch)
@@ -311,7 +314,7 @@ def _adts_frames(data: bytes) -> list[bytes]:
 def strip_extra_audio(ts: bytes, k: int = 0) -> bytes:
     """Beholder bare video + AAC-sporet (uten omkoding, samme tidsstempler og PID-er
     som sensurerte biter), så alle biter har samme spor og nettlesere kan spille dem."""
-    return _run(["ffmpeg", "-v", "error", "-copyts", "-f", "mpegts", "-i", "pipe:0",
+    return _run(["ffmpeg", "-v", "error", *PROBE, "-copyts", "-f", "mpegts", "-i", "pipe:0",
                  "-map", "0:v:0?", "-map", f"0:a:{k}?", "-c", "copy",
                  "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-mpegts_copyts", "1",
                  "-streamid", "0:256", "-streamid", "1:257", "pipe:1"], ts)
@@ -329,7 +332,7 @@ def censor_segment(segs: list[bytes], idx: int, plan: CensorPlan, base: float,
         return target  # ingen lyd i biten
     sr, ch = _audio_params(target, k)
     window = b"".join(segs)
-    raw = _run(["ffmpeg", "-v", "error", "-f", "mpegts", "-i", "pipe:0", "-map", f"0:a:{k}",
+    raw = _run(["ffmpeg", "-v", "error", *PROBE, "-f", "mpegts", "-i", "pipe:0", "-map", f"0:a:{k}",
                 "-f", "f32le", "-ar", str(sr), "-ac", str(ch), "pipe:1"], window)
     pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, ch).copy()
     if not len(pcm):
@@ -363,7 +366,7 @@ def censor_segment(segs: list[bytes], idx: int, plan: CensorPlan, base: float,
     with tempfile.TemporaryDirectory(prefix="bannefilter-") as td:
         vpath = Path(td) / "seg.ts"
         vpath.write_bytes(target)
-        out = _run(["ffmpeg", "-v", "error", "-copyts", "-i", str(vpath),
+        out = _run(["ffmpeg", "-v", "error", "-copyts", *PROBE, "-i", str(vpath),
                     "-itsoffset", f"{pts_target[0] / TS_CLOCK:.6f}", "-f", "aac", "-i", "pipe:0",
                     "-map", "0:v:0?", "-map", "1:a:0", "-c", "copy",
                     "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-mpegts_copyts", "1",

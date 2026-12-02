@@ -150,6 +150,8 @@ def create_app(data_dir: Path | str | None = None,
             "hits_total": p.get("hits_total", 0), "hits_enabled": p.get("hits_enabled", 0),
             "video_url": video_url, "created_at": p["created_at"],
             "playable_until": playable_until, "wait_s": None if wait_s is None else round(wait_s),
+            "speed": (doc or {}).get("rate") if doc and doc.get("safe_until") is not None else None,
+            "backend": (doc or {}).get("backend"),
         }
 
     def hit_out(h: dict, idx: Mapping[str, dict], ddir: Path) -> dict:

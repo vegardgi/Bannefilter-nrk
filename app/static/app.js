@@ -196,6 +196,7 @@ function renderProgress() {
   let text = p.status === "error" ? "Stoppet." : `${STATUS_LABEL[p.status] || p.status} – ${pct} %`;
   if (isBusy(p) && p.video_url && p.playable_until) {
     text += ` · Klar til avspilling fram til ${fmtTime(p.playable_until)}`;
+    if (p.speed) text += ` · fart ${p.speed.toFixed(1).replace(".", ",")}× avspilling${p.backend ? " (" + p.backend + ")" : ""}`;
     if (p.wait_s > 0) text += ` – vent ca. ${Math.ceil(p.wait_s / 60)} min før du starter, så slipper du stopp`;
     else if (p.wait_s === 0) text += " – du kan starte nå";
     else text += " – du kan starte nå (resten behandles mens du ser)";
@@ -246,12 +247,24 @@ function loadHlsJs() {
   }
   return hlsLoader;
 }
+// Safari (Mac/iPhone) spiller HLS selv – og må gjøre det for at AirPlay skal virke.
+// Andre nettlesere (Chrome m.fl.) får hls.js, også om de påstår at de kan HLS: Chromes
+// egen HLS-støtte takler ikke en spilleliste som vokser mens programmet behandles.
+const IS_SAFARI = /^((?!chrome|chromium|crios|edg|android|firefox).)*safari/i.test(navigator.userAgent);
 function setVideoSrc(v, url) {
   if (hls) { hls.destroy(); hls = null; }
-  if (v.canPlayType("application/vnd.apple.mpegurl")) { v.src = url; return; }
+  if (IS_SAFARI && v.canPlayType("application/vnd.apple.mpegurl")) { v.src = url; return; }
   loadHlsJs().then((Hls) => {
     if (!Hls || !Hls.isSupported()) { toast("Nettleseren kan ikke spille av strømmen. Bruk Safari."); return; }
-    hls = new Hls();
+    hls = new Hls({ startPosition: 0, maxBufferLength: 60 });
+    hls.on(Hls.Events.ERROR, (_e, d) => {
+      console.warn("hls.js", d);
+      if (d.fatal) {
+        toast(`Avspillingsfeil: ${d.details || d.type}`);
+        if (d.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+        else if (d.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+      }
+    });
     hls.loadSource(url);
     hls.attachMedia(v);
   }).catch((e) => toast(e.message));
@@ -664,6 +677,10 @@ function init() {
   setupWordForm();
   setupRecording();
   $("video").addEventListener("play", stopPreview);
+$("video").addEventListener("error", () => {
+  const e = $("video").error;
+  if (e) toast(`Videoen kan ikke spilles (feil ${e.code}${e.message ? ": " + e.message : ""})`);
+});
 if (["localhost", "127.0.0.1", "::1"].includes(location.hostname)) $("airplay-hint").hidden = false;
 
   Promise.all([loadRecordings(), loadWords(), loadHistory()]).then(async () => {
