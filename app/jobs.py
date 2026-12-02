@@ -244,22 +244,105 @@ class JobRunner:
             )
             p = self._check(pid)
 
-        # 2) downloading – kun lydsporet, som 16 kHz mono (video lagres aldri).
-        self._stage(pid, "downloading")
-        if not have_transcript and not wav.exists():
-            self._download_audio(pid, p, wav, progress=True)
+        build = time.time_ns()
+        if not have_transcript and self._progressive_ok():
+            # 2+3) last ned og transkriber fortløpende; avspilling kan starte underveis
+            self._progressive(pid, p, wav, build)
+        else:
+            # 2) downloading – kun lydsporet, som 16 kHz mono (video lagres aldri).
+            self._stage(pid, "downloading")
+            if not have_transcript and not wav.exists():
+                self._download_audio(pid, p, wav, progress=True)
 
-        # 3) transcribing
-        self._stage(pid, "transcribing")
-        if not have_transcript:
-            transcript = self.m.transcribe.transcribe(wav, progress_cb=self._progress_cb(pid, "transcribing"))
-            self._check(pid)
-            self.db.save_transcript(pid, transcript)
-            if p.get("duration_s") is None and transcript.get("duration"):
-                self.db.update_program(pid, duration_s=float(transcript["duration"]))
+            # 3) transcribing
+            self._stage(pid, "transcribing")
+            if not have_transcript:
+                transcript = self.m.transcribe.transcribe(wav, progress_cb=self._progress_cb(pid, "transcribing"))
+                self._check(pid)
+                transcript["complete"] = True
+                self.db.save_transcript(pid, transcript)
+                if p.get("duration_s") is None and transcript.get("duration"):
+                    self.db.update_program(pid, duration_s=float(transcript["duration"]))
 
         # 4+5) matching + building
-        self._match_and_build(pid)
+        self._match_and_build(pid, build=build)
+
+    # ------------------------------------------------- fortløpende behandling
+    FIRST_CHUNK_S = 30.0    # kort første vindu, så avspilling kan starte raskt
+    CHUNK_S = 120.0         # deretter lange vinduer (korte vinduer er mye tregere per sekund lyd)
+    COMMIT_MARGIN_S = 4.0   # segmenter så nær vindusslutten transkriberes på nytt i neste vindu
+
+    def _progressive_ok(self) -> bool:
+        return (hasattr(self.m.transcribe, "transcribe_window")
+                and hasattr(self.m.nrk, "AudioDownload"))
+
+    def _progressive(self, pid: str, p: dict, wav: Path, build: int) -> None:
+        """Laster ned lyd og transkriberer i vinduer på CHUNK_S sekunder. Etter hvert
+        vindu oppdateres treff og sensurplan, slik at alt fram til `safe_until` kan
+        strømmes mens resten behandles."""
+        prev = self.db.get_transcript(pid) or {}
+        transcript = {"segments": list(prev.get("segments", [])), "complete": False,
+                      "transcribed_until": float(prev.get("transcribed_until", 0.0))}
+        wav.unlink(missing_ok=True)
+        self._stage(pid, "transcribing")
+        dl = self.m.nrk.AudioDownload(p["hls_url"], wav, p.get("duration_s")).start()
+        total = float(p.get("duration_s") or 0.0)
+        pos = transcript["transcribed_until"]
+        t_start, pos_start = None, pos   # fartsmåling starter etter første vindu (modellasting)
+        first = True
+        try:
+            while True:
+                self._check(pid)
+                chunk = self.FIRST_CHUNK_S if first else self.CHUNK_S
+                avail = dl.wait_for(pos + chunk)
+                end = min(pos + chunk, avail)
+                final = dl.done and end >= dl.available_s - 0.05
+                if final and end - pos < 0.3:
+                    break
+                audio = self.m.transcribe.read_wav_window(wav, pos, end)
+                t_win = time.monotonic()
+                segs = self.m.transcribe.transcribe_window(audio, pos)
+                log.info("%s: transkriberte %.0f–%.0f s på %.1f s", pid, pos, end, time.monotonic() - t_win)
+                if final:
+                    keep, new_pos = segs, end
+                else:
+                    keep = [x for x in segs if x["end"] <= end - self.COMMIT_MARGIN_S]
+                    if keep:
+                        last = keep[-1]["words"][-1]["end"] if keep[-1].get("words") else keep[-1]["end"]
+                        new_pos = max(last, pos + 1.0)
+                    elif not segs:
+                        new_pos = max(end - self.COMMIT_MARGIN_S, pos + 1.0)
+                    elif segs[0]["start"] >= pos + 1.0:
+                        # Talen starter sent i vinduet: ta den i neste vindu, ingenting går tapt.
+                        new_pos = min(end - self.COMMIT_MARGIN_S, segs[0]["start"])
+                    else:
+                        # Ett langt segment over hele vinduet: behold alt.
+                        keep, new_pos = segs, end
+                transcript["segments"] += keep
+                transcript["transcribed_until"] = new_pos
+                pos = new_pos
+                if final:
+                    break
+                self.db.save_transcript(pid, transcript)
+                rate = None
+                if t_start is None:
+                    t_start, pos_start = time.monotonic(), pos
+                else:
+                    elapsed = time.monotonic() - t_start
+                    rate = (pos - pos_start) / elapsed if elapsed > 0 else None
+                first = False
+                if total:
+                    lo, hi = STAGES["transcribing"]
+                    self.db.update_program(pid, progress=lo + (hi - lo) * min(1.0, pos / total))
+                self._match_and_build(pid, build=build, safe_until=pos, rate=rate)
+        finally:
+            dl.stop()
+        transcript["complete"] = True
+        transcript["duration"] = dl.available_s
+        self._check(pid)
+        self.db.save_transcript(pid, transcript)
+        if not p.get("duration_s"):
+            self.db.update_program(pid, duration_s=dl.available_s)
 
     def _download_audio(self, pid: str, p: dict, wav: Path, progress: bool = False) -> None:
         tmp = wav.with_name("audio16k.part.wav")
@@ -334,14 +417,19 @@ class JobRunner:
             out.append({**h, "start": c["start"], "end": c["end"]} if c else h)
         return out
 
-    def _match_and_build(self, pid: str) -> None:
+    def _match_and_build(self, pid: str, build: int | None = None,
+                         safe_until: float | None = None, rate: float | None = None) -> None:
+        """Matcher, finjusterer og skriver sensurplanen. Med safe_until er det en
+        delvis plan under fortløpende behandling (status endres ikke, lyden beholdes)."""
+        partial = safe_until is not None
         pdir = program_dir(self.data_dir, pid)
         pdir.mkdir(parents=True, exist_ok=True)
 
         # matching – dirty nullstilles her: endringer gjort etter dette tidspunktet
         # er ikke med i bygget og skal gi dirty=true igjen.
-        self._stage(pid, "matching")
-        self.db.update_program(pid, dirty=False)
+        if not partial:
+            self._stage(pid, "matching")
+            self.db.update_program(pid, dirty=False)
         transcript = self.db.get_transcript(pid)
         words = self.db.list_words()
         wordlist = [{"word": w["word"], "match": w["match"]} for w in words if w["enabled"]]
@@ -349,13 +437,15 @@ class JobRunner:
         try:
             found = self._refine(pid, transcript, found)
         finally:
-            # Lyden trengs ikke lenger – ingenting av programmet blir liggende.
-            (pdir / "audio16k.wav").unlink(missing_ok=True)
+            if not partial:
+                # Lyden trengs ikke lenger – ingenting av programmet blir liggende.
+                (pdir / "audio16k.wav").unlink(missing_ok=True)
         self._check(pid)
         hits = self.db.replace_hits(pid, found)
 
         # building – sensurplanen som strømmingen bruker (bare tider og valg, ingen lyd).
-        self._stage(pid, "building")
+        if not partial:
+            self._stage(pid, "building")
         idx = words_index(words)
         plan = []
         for h in hits:
@@ -365,7 +455,13 @@ class JobRunner:
             plan.append({"start": h["start"], "end": h["end"], "word": h["word"],
                          "replacement": r["replacement"],
                          "recording_path": str(r["recording_path"]) if r["recording_path"] else None})
+        if build is None:
+            build = time.time_ns()
+        doc = {"hits": plan, "build": build, "safe_until": safe_until, "rate": rate,
+               "updated": time.time()}
         tmp = pdir / "censor.part.json"
-        tmp.write_text(json.dumps({"hits": plan}))
+        tmp.write_text(json.dumps(doc))
         os.replace(tmp, pdir / "censor.json")
+        if partial:
+            return
         self.db.update_program(pid, status="ready", progress=1.0, error=None, built_at=time.time())

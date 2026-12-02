@@ -55,26 +55,32 @@ Endrer du ordlisten eller slår av enkelttreff, trykker du «Bruk endringene» �
 lagrede transkripsjonen, så det går på sekunder i stedet for å transkribere på nytt.
 (Nye banneord i ordlisten får finjustert tidskoden sin; da hentes lyden kort på nytt.)
 
+## Fart: se mens den jobber
+
+Du trenger ikke vente til programmet er ferdig behandlet. Lyden hentes fra NRK på
+noen sekunder (parallelt), og transkriberingen går fortløpende i biter. Etter et
+par minutter dukker spilleren opp, og den viser hvor langt behandlingen har kommet
+og om du kan starte med en gang eller bør vente litt for å slippe stopp.
+
+På Mac med Apple Silicon brukes **MLX** (Apples GPU-rammeverk) automatisk, som er
+mange ganger raskere enn CPU. Første gang konverteres NB-Whisper verbatim til
+MLX-format (et par minutter, lagres i `~/.cache/bannefilter/mlx`). Modellene lastes
+i bakgrunnen når serveren starter, så start den gjerne litt før du skal se.
+
 ## Modellvalg
 
 Standard er `NbAiLab/nb-whisper-large-verbatim` (NB-Whisper fra Nasjonalbiblioteket,
-«verbatim» beholder banning og muntlig språk). Den er mest treffsikker, men treg på CPU
-– målt til ca. 2× sanntid på 4 CPU-kjerner (44 min program på ca. 20 min). Velg en mindre modell med
-miljøvariabelen `BANNEFILTER_MODEL`:
+«verbatim» beholder banning og muntlig språk). Velg en annen med `BANNEFILTER_MODEL`,
+f.eks. `NbAiLab/nb-whisper-medium-verbatim` (raskere, litt mindre treffsikker).
 
-| Modell | Fart | Treffsikkerhet |
+Andre innstillinger:
+
+| Variabel | Standard | Betydning |
 |---|---|---|
-| `NbAiLab/nb-whisper-large-verbatim` (standard) | treg | best |
-| `NbAiLab/nb-whisper-medium-verbatim` | ca. 2× raskere | god |
-| `NbAiLab/nb-whisper-small-verbatim` | ca. 5× raskere | grei |
-
-```sh
-BANNEFILTER_MODEL=NbAiLab/nb-whisper-medium-verbatim uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
-
-`BANNEFILTER_MODEL` kan også peke på en lokal mappe med en CTranslate2-modell.
-Andre innstillinger: `BANNEFILTER_COMPUTE` (standard `int8`), `BANNEFILTER_THREADS`
-(antall CPU-tråder, `0` = alle). faster-whisper bruker CPU på Mac (ikke GPU).
+| `BANNEFILTER_BACKEND` | `auto` | `mlx` (Apple-GPU) eller `cpu` (faster-whisper) |
+| `BANNEFILTER_BEAM` | `1` | Beam-størrelse på CPU (`5` er litt grundigere, ca. 40 % tregere) |
+| `BANNEFILTER_KEEP_DAYS` | `7` | Slett programmer som ikke er sett på så mange dager (`0` = aldri) |
+| `BANNEFILTER_DATA` | `./data` | Hvor database og opptak lagres |
 
 ## Tester
 

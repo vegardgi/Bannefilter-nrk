@@ -127,9 +127,17 @@ function startPolling() {
     try {
       const p = await api(`/api/programs/${encodeURIComponent(id)}`);
       if (!state.program || state.program.id !== id) return;
+      const prevHits = state.program.hits_total, hadVideo = !!state.program.video_url;
       state.program = p;
       renderProgress();
       renderDirty();
+      if (isBusy(p) && p.video_url) {
+        // Fortløpende behandling: vis spilleren og nye treff etter hvert.
+        if (p.hits_total !== prevHits || !hadVideo) {
+          try { state.hits = await api(`/api/programs/${encodeURIComponent(id)}/hits`); } catch (e) { /* prøver igjen */ }
+        }
+        renderProgram();
+      }
       if (!isBusy(p)) {
         stopPolling();
         await onProgramSettled(p, false);
@@ -185,8 +193,14 @@ function renderProgress() {
   const bar = box.querySelector(".bar");
   bar.setAttribute("aria-valuenow", String(pct));
   $("bar-fill").style.width = pct + "%";
-  $("progress-text").textContent =
-    p.status === "error" ? "Stoppet." : `${STATUS_LABEL[p.status] || p.status} – ${pct} %`;
+  let text = p.status === "error" ? "Stoppet." : `${STATUS_LABEL[p.status] || p.status} – ${pct} %`;
+  if (isBusy(p) && p.video_url && p.playable_until) {
+    text += ` · Klar til avspilling fram til ${fmtTime(p.playable_until)}`;
+    if (p.wait_s > 0) text += ` – vent ca. ${Math.ceil(p.wait_s / 60)} min før du starter, så slipper du stopp`;
+    else if (p.wait_s === 0) text += " – du kan starte nå";
+    else text += " – du kan starte nå (resten behandles mens du ser)";
+  }
+  $("progress-text").textContent = text;
   if (p.status === "ready") setTimeout(() => { if (state.program?.status === "ready") box.hidden = true; }, 1500);
 }
 
@@ -203,7 +217,7 @@ function renderProgram() {
   renderDirty();
 
   const v = $("video");
-  if (p.video_url && p.status === "ready") {
+  if (p.video_url) {
     const want = p.video_url; // backend legger selv på ?v=<mtime>, som endres ved ombygging
     if (v.dataset.base !== want) {
       const t = v.dataset.pid === p.id ? v.currentTime : 0;

@@ -100,7 +100,7 @@ def test_media_playlist_output(hls):
     lines = src.media_playlist(0).splitlines()
     assert lines[0] == "#EXTM3U" and lines[-1] == "#EXT-X-ENDLIST"
     assert lines.count("#EXT-X-MEDIA-SEQUENCE:0") == 1
-    assert "#EXT-X-PLAYLIST-TYPE:VOD" in lines
+    assert "#EXT-X-PLAYLIST-TYPE:EVENT" in lines
     assert [l for l in lines if l.endswith(".ts")] == [f"v0/{i}.ts" for i in range(N_SEGMENTS)]
     assert sum(l.startswith("#EXTINF:2.000,") for l in lines) == N_SEGMENTS
 
@@ -117,7 +117,7 @@ def test_media_playlist_adds_vod_and_resets_sequence(tmp_path):
     assert [round(s, 2) for _, s, _ in v.segments] == [0.0, 4.8]
     text = src.media_playlist(0)
     assert "MEDIA-SEQUENCE:42" not in text and "MEDIA-SEQUENCE:0" in text
-    assert "#EXT-X-PLAYLIST-TYPE:VOD" in text
+    assert "#EXT-X-PLAYLIST-TYPE:EVENT" in text
     assert "#EXT-X-TARGETDURATION:5" in text
     assert text.count("#EXT-X-ENDLIST") == 1 and text.rstrip().endswith("#EXT-X-ENDLIST")
     assert "#EXTINF:4.800," in text and "#EXTINF:3.100," in text

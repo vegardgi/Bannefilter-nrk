@@ -287,7 +287,10 @@ class Database:
         return json.loads(row["data"]) if row else None
 
     def has_transcript(self, pid: str) -> bool:
-        return self._one("SELECT 1 AS x FROM transcripts WHERE program_id=?", (pid,)) is not None
+        """True bare for en fullstendig transkripsjon (en delvis fra fortløpende
+        behandling har complete=false)."""
+        t = self.get_transcript(pid)
+        return t is not None and t.get("complete", True) is not False
 
     def save_transcript(self, pid: str, transcript: dict) -> None:
         self._exec(

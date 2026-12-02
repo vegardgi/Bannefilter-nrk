@@ -458,7 +458,7 @@ def test_hls_media_playlist_matches_source(env, n):
     assert len(seg_uris(r.text)) == len(env.hls.segs[n]) == N_SEGMENTS
     assert seg_uris(r.text) == [f"v{n}/{i}.ts" for i in range(N_SEGMENTS)]
     assert sum(l.startswith("#EXTINF:") for l in lines) == N_SEGMENTS
-    assert "#EXT-X-PLAYLIST-TYPE:VOD" in lines and "#EXT-X-MEDIA-SEQUENCE:0" in lines
+    assert "#EXT-X-PLAYLIST-TYPE:EVENT" in lines and "#EXT-X-MEDIA-SEQUENCE:0" in lines
     assert any(l.startswith("#EXT-X-TARGETDURATION:") for l in lines)
     total = sum(float(l.split(":")[1].rstrip(",")) for l in lines if l.startswith("#EXTINF:"))
     assert total == pytest.approx(14.0, abs=0.05)

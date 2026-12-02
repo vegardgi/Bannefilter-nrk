@@ -45,6 +45,8 @@ def keep_days() -> float:
         return 7.0
 
 
+MIN_PLAYABLE_S = 20.0   # så mye må være behandlet før avspilling kan starte
+
 LEGACY_MEDIA = ("source.mp4", "video.mp4", "source.part.mp4", "video.part.mp4",
                 "censored.part.m4a", "audio16k.part.wav")
 
@@ -84,6 +86,8 @@ def create_app(data_dir: Path | str | None = None,
     async def lifespan(app: FastAPI):
         if not logging.getLogger().handlers:
             logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
+        for noisy in ("httpx", "httpx2", "huggingface_hub", "faster_whisper"):
+            logging.getLogger(noisy).setLevel(logging.WARNING)
         ddir = Path(data_dir).resolve() if data_dir else default_data_dir()
         (ddir / "programs").mkdir(parents=True, exist_ok=True)
         (ddir / "recordings").mkdir(parents=True, exist_ok=True)
@@ -96,6 +100,8 @@ def create_app(data_dir: Path | str | None = None,
         if start_worker:
             cleanup(db, runner, ddir, app.state.streamer)
             runner.start()
+            if os.environ.get("BANNEFILTER_WARMUP", "1") != "0" and not modules:
+                threading.Thread(target=_warm_up, name="bannefilter-oppvarming", daemon=True).start()
             threading.Thread(target=_cleanup_loop, args=(stop, db, runner, ddir, app.state.streamer),
                              name="bannefilter-cleanup", daemon=True).start()
         log.info("Bannefilter klar. Datamappe: %s", ddir)
@@ -113,17 +119,37 @@ def create_app(data_dir: Path | str | None = None,
         s = request.app.state
         return s.db, s.runner, s.data_dir
 
+    def read_censor(ddir: Path, pid: str) -> dict | None:
+        try:
+            return json.loads((program_dir(ddir, pid) / "censor.json").read_text())
+        except (OSError, ValueError):
+            return None
+
     def program_out(p: dict, ddir: Path) -> dict:
-        plan = program_dir(ddir, p["id"]) / "censor.json"
-        video_url = None
-        if plan.exists():
-            video_url = f"/hls/{p['id']}/master.m3u8?v={plan.stat().st_mtime_ns // 1_000_000}"
+        doc = read_censor(ddir, p["id"])
+        video_url = playable_until = wait_s = None
+        if doc is not None:
+            safe = doc.get("safe_until")
+            dur = float(p["duration_s"] or 0)
+            if safe is None:
+                playable_until = dur or None
+            else:
+                playable_until = max(0.0, float(safe) - 3.0)
+                rate = doc.get("rate")
+                if rate and dur:
+                    # Hvor lenge bør man vente før man starter fra begynnelsen, for at
+                    # avspillingen ikke skal ta igjen behandlingen? (30 s slakk)
+                    left = max(0.0, dur - float(safe)) / float(rate)
+                    wait_s = max(0.0, left - dur + 30.0)
+            if safe is None or playable_until >= MIN_PLAYABLE_S:
+                video_url = f"/hls/{p['id']}/master.m3u8?v={doc.get('build') or 0}"
         return {
             "id": p["id"], "url": p["url"], "title": p["title"], "duration_s": p["duration_s"],
             "status": p["status"], "progress": round(float(p["progress"] or 0), 4),
             "error": p["error"], "dirty": p["dirty"],
             "hits_total": p.get("hits_total", 0), "hits_enabled": p.get("hits_enabled", 0),
             "video_url": video_url, "created_at": p["created_at"],
+            "playable_until": playable_until, "wait_s": None if wait_s is None else round(wait_s),
         }
 
     def hit_out(h: dict, idx: Mapping[str, dict], ddir: Path) -> dict:
@@ -394,7 +420,9 @@ def create_app(data_dir: Path | str | None = None,
         streamer = request.app.state.streamer
         plan = streamer.plan(pid)
         if plan is None or plan.version != version:
-            plan = request.app.state.mods.stream.CensorPlan(json.loads(f.read_text())["hits"], version)
+            doc = json.loads(f.read_text())
+            plan = request.app.state.mods.stream.CensorPlan(doc["hits"], version,
+                                                            safe_until=doc.get("safe_until"))
             streamer.set_plan(pid, plan)
         return plan
 
@@ -414,9 +442,10 @@ def create_app(data_dir: Path | str | None = None,
 
     @app.get("/hls/{pid}/v{n}.m3u8")
     def hls_media(pid: str, n: int, request: Request) -> Response:
+        plan = stream_plan(request, pid)
         src = stream_source(request, pid)
         try:
-            text = src.media_playlist(n)
+            text = src.media_playlist(n, safe_until=plan.safe_until)
         except request.app.state.mods.stream.StreamError as e:
             raise HTTPException(404, str(e))
         return Response(text, media_type="application/vnd.apple.mpegurl", headers=playlist_headers)
@@ -427,7 +456,7 @@ def create_app(data_dir: Path | str | None = None,
         src = stream_source(request, pid)
         try:
             data = request.app.state.streamer.segment(pid, src, n, i, plan)
-        except request.app.state.mods.stream.NotFound as e:
+        except (request.app.state.mods.stream.NotFound, request.app.state.mods.stream.NotReady) as e:
             raise HTTPException(404, str(e))
         except request.app.state.mods.stream.StreamError as e:
             log.warning("Bit %s/%s/%s feilet: %s", pid, n, i, e)
@@ -446,6 +475,19 @@ def create_app(data_dir: Path | str | None = None,
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR, check_dir=False), name="static")
     return app
+
+
+def _warm_up() -> None:
+    """Laster tale- og justeringsmodellene i bakgrunnen ved oppstart, så det første
+    programmet kommer raskt i gang."""
+    from . import align, transcribe
+    t = time.monotonic()
+    transcribe.warm_up()
+    try:
+        align.get_aligner()
+    except Exception:  # noqa: BLE001
+        log.exception("Kunne ikke forhåndslaste justeringsmodellen")
+    log.info("Modellene er lastet (%.0f s)", time.monotonic() - t)
 
 
 def cleanup(db: Database, runner: JobRunner, ddir: Path, streamer=None) -> None:

@@ -34,6 +34,7 @@ AAC_FRAME = 1024
 AAC_ENCODER_DELAY = 1024       # ffmpeg sin aac-koder legger inn 1024 samples forsinkelse
 AUDIO_BITRATE = "192k"
 DUCK_DB, FADE_MS, MARGIN_MS = -30.0, 30.0, 80.0
+SAFE_MARGIN_S = 3.0          # biter må slutte så langt før grensen for ferdig behandlet lyd
 
 
 class StreamError(RuntimeError):
@@ -42,6 +43,10 @@ class StreamError(RuntimeError):
 
 class NotFound(StreamError):
     """Ukjent variant eller bit."""
+
+
+class NotReady(StreamError):
+    """Biten er ikke ferdig behandlet ennå (fortløpende behandling)."""
 
 
 # --------------------------------------------------------------------------
@@ -177,15 +182,23 @@ class Source:
             out += [v.inf, f"v{n}.m3u8"]
         return "\n".join(out) + "\n"
 
-    def media_playlist(self, n: int) -> str:
+    def media_playlist(self, n: int, safe_until: float | None = None) -> str:
+        """Spilleliste for variant n. Med safe_until (fortløpende behandling) tas bare
+        biter som er ferdig behandlet med, og lista får ikke ENDLIST – spilleren henter
+        den da på nytt og ser nye biter etter hvert. Typen er alltid EVENT, så den ikke
+        endres når behandlingen blir ferdig (det tillater ikke HLS)."""
         v = self.variant(n)
-        out = ["#EXTM3U"] + [h for h in v.header if not h.startswith("#EXT-X-MEDIA-SEQUENCE")]
-        if not any(h.startswith("#EXT-X-PLAYLIST-TYPE") for h in out):
-            out.append("#EXT-X-PLAYLIST-TYPE:VOD")
-        out.append("#EXT-X-MEDIA-SEQUENCE:0")
-        for i, (_, _, dur) in enumerate(v.segments):
+        out = ["#EXTM3U"] + [h for h in v.header
+                             if not h.startswith(("#EXT-X-MEDIA-SEQUENCE", "#EXT-X-PLAYLIST-TYPE",
+                                                  "#EXT-X-START", "#EXT-X-ENDLIST"))]
+        out += ["#EXT-X-PLAYLIST-TYPE:EVENT", "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES",
+                "#EXT-X-MEDIA-SEQUENCE:0"]
+        for i, (_, start, dur) in enumerate(v.segments):
+            if safe_until is not None and start + dur > safe_until - SAFE_MARGIN_S:
+                break
             out += [f"#EXTINF:{dur:.3f},", f"v{n}/{i}.ts"]
-        out.append("#EXT-X-ENDLIST")
+        if safe_until is None:
+            out.append("#EXT-X-ENDLIST")
         return "\n".join(out) + "\n"
 
     def audio_base(self, n: int, seg0: bytes | None = None) -> float:
@@ -218,9 +231,10 @@ def _audio_params(ts: bytes) -> tuple[int, int]:
 class CensorPlan:
     """Treffene som skal sensureres (fra siste bygg), med tidsintervallene de påvirker."""
 
-    def __init__(self, hits: list[dict], version: str):
+    def __init__(self, hits: list[dict], version: str, safe_until: float | None = None):
         self.hits = [h for h in hits if h.get("end") is not None]
         self.version = version
+        self.safe_until = safe_until   # None = hele programmet er behandlet
         self._recs: dict = {}
         self._iv = []
         rec_len = {}
@@ -235,6 +249,16 @@ class CensorPlan:
                         rec_len[p] = 0.0
                 extra = max(extra, rec_len[p] / 2 + FADE_MS / 1000.0 + 0.05)
             self._iv.append((h["start"] - extra, max(h["end"], h["start"]) + extra))
+
+    def ready(self, t_end: float) -> bool:
+        """Er alt fram til t_end ferdig behandlet?"""
+        return self.safe_until is None or t_end <= self.safe_until - SAFE_MARGIN_S
+
+    def signature(self, t0: float, t1: float) -> tuple:
+        """Identifiserer treffene som påvirker [t0, t1) – brukes som cachenøkkel, så en
+        ferdig laget bit gjenbrukes selv om planen ellers oppdateres."""
+        return tuple((round(h["start"], 3), round(h["end"], 3), h.get("replacement"),
+                      h.get("recording_path")) for h in self.hits_near(t0, t1))
 
     def touches(self, t0: float, t1: float) -> bool:
         return any(a < t1 and b > t0 for a, b in self._iv)
@@ -376,13 +400,13 @@ class Streamer:
         v = src.variant(n)
         t_end = v.segments[i][1] + v.segments[i][2] + self.prefetch_s
         todo = [k for k in range(i + 1, len(v.segments))
-                if v.segments[k][1] < t_end
+                if v.segments[k][1] < t_end and plan.ready(v.segments[k][1] + v.segments[k][2])
                 and plan.touches(v.segments[k][1], v.segments[k][1] + v.segments[k][2])]
         with self._lock:
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bannefilter-prefetch")
             for k in todo:
-                key = (pid, n, k, plan.version)
+                key = self._key(pid, n, k, v, plan)
                 if key in self._queued or self.out_cache.get(key) is not None:
                     continue
                 self._queued.add(key)
@@ -398,14 +422,23 @@ class Streamer:
             with self._lock:
                 self._queued.discard(key)
 
+    @staticmethod
+    def _key(pid: str, n: int, i: int, v: Variant, plan: CensorPlan) -> tuple:
+        lo, hi = max(0, i - 1), min(len(v.segments), i + 2) - 1
+        t0 = v.segments[lo][1]
+        t1 = v.segments[hi][1] + v.segments[hi][2]
+        return (pid, n, i, plan.signature(t0 - 2, t1 + 2))
+
     def _segment(self, pid: str, src: Source, n: int, i: int, plan: CensorPlan | None) -> bytes:
         v = src.variant(n)
         if not 0 <= i < len(v.segments):
             raise NotFound("Ukjent bit")
         url, start, dur = v.segments[i]
+        if plan is not None and not plan.ready(start + dur):
+            raise NotReady("Denne delen er ikke ferdig behandlet ennå")
         if plan is None or not plan.touches(start, start + dur):
             return self._raw(url)
-        key = (pid, n, i, plan.version)
+        key = self._key(pid, n, i, v, plan)
         out = self.out_cache.get(key)
         if out is not None:
             return out
