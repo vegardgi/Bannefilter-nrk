@@ -22,7 +22,12 @@ FFPROBE = "ffprobe"
 
 BEEP_HZ = 1000.0
 BEEP_FADE_MS = 10.0
-BEEP_MIN_MS = 120.0         # korteste pip
+BEEP_MIN_MS = 120.0         # korteste pip (og korteste innsatte opptak)
+# Dempingen skal treffe selve ordet og ikke ordene rundt: liten margin og kort fade.
+MARGIN_MS = 25.0
+FADE_MS = 15.0
+DUCK_DB = -30.0
+MAX_STRETCH = 4.0           # opptak presses/strekkes maks så mye; ellers kuttes/fylles
 BEEP_REL_DB = -6.0          # pip litt lavere enn omkringliggende tale
 REF_SECONDS = 1.0           # RMS-referansevindu før/etter hullet
 DEFAULT_REF_RMS = 0.03      # ca. -30 dBFS, brukes hvis alt rundt er stille
@@ -39,9 +44,9 @@ class AudioError(RuntimeError):
 # ffmpeg-hjelpere
 # --------------------------------------------------------------------------
 
-def _run(cmd: list[str], what: str) -> bytes:
+def _run(cmd: list[str], what: str, inp: bytes | None = None) -> bytes:
     try:
-        p = subprocess.run(cmd, capture_output=True)
+        p = subprocess.run(cmd, capture_output=True, input=inp)
     except FileNotFoundError as e:
         raise AudioError("ffmpeg er ikke installert") from e
     if p.returncode != 0:
@@ -177,6 +182,43 @@ class _Power:
 # Plan: dempeområder og overlegg
 # --------------------------------------------------------------------------
 
+def fit_length(x: np.ndarray, sr: int, n: int) -> np.ndarray:
+    """Tidsstrekker et monoopptak til nøyaktig n samples med ffmpeg «atempo»
+    (endrer farten, ikke tonehøyden). Utover MAX_STRETCH kuttes/fylles resten."""
+    x = np.asarray(x, dtype=np.float32)
+    if n <= 0 or not len(x):
+        return np.zeros(max(n, 0), dtype=np.float32)
+    factor = len(x) / n
+    if abs(factor - 1.0) > 0.03:
+        f = min(max(factor, 1 / MAX_STRETCH), MAX_STRETCH)
+        steps = []
+        while f > 2.0:
+            steps.append(2.0)
+            f /= 2.0
+        while f < 0.5:
+            steps.append(0.5)
+            f /= 0.5
+        steps.append(f)
+        flt = ",".join(f"atempo={v:.6f}" for v in steps)
+        try:
+            raw = _run([FFMPEG, "-v", "error", "-f", "f32le", "-ar", str(sr), "-ac", "1",
+                        "-i", "pipe:0", "-filter:a", flt, "-f", "f32le", "-ar", str(sr), "-ac", "1",
+                        "pipe:1"], "tidsstrekking av opptak", inp=x.tobytes())
+            x = np.frombuffer(raw, dtype="<f4").copy()
+        except AudioError as e:
+            log.warning("Klarte ikke å tilpasse lengden på opptaket: %s", e)
+    if len(x) >= n:
+        x = x[:n].copy()
+    else:
+        x = np.concatenate([x, np.zeros(n - len(x), dtype=np.float32)])
+    fb = min(int(0.008 * sr), n // 4)          # kort fade i begge ender mot klikk
+    if fb > 0:
+        ramp = np.linspace(0.0, 1.0, fb, dtype=np.float32)
+        x[:fb] *= ramp
+        x[-fb:] *= ramp[::-1]
+    return x
+
+
 class _Overlay:
     __slots__ = ("o0", "o1", "kind", "data", "gain", "word")
 
@@ -211,10 +253,12 @@ class _Plan:
                     log.warning("Opptak mangler for treff «%s», bruker pip", h.get("word"))
                     kind = "beep"
             if kind == "recording":
-                L = len(rec)
+                # Opptaket presses (eller strekkes) til ordets lengde, uten å endre
+                # tonehøyden, og legges nøyaktig over ordet. Dempingen utvides aldri.
+                L = max(e - s, int(BEEP_MIN_MS * sr / 1000.0))
                 o0 = (s + e) // 2 - L // 2
-                a, b = min(a, o0), max(b, o0 + L)
-                overlays.append(_Overlay(o0, o0 + L, "rec", rec, word=(s, e)))
+                fitted = self._fit(h.get("recording_path"), rec, L)
+                overlays.append(_Overlay(o0, o0 + L, "rec", fitted, word=(s, e)))
             elif kind == "beep":
                 # Pipet følger selve ordet (ikke dempemarginen), men er minst BEEP_MIN_MS
                 # og sentrert på ordet om ordet er svært kort.
@@ -247,6 +291,12 @@ class _Plan:
             else:
                 out.append([a, b])
         return out
+
+    def _fit(self, path, rec: np.ndarray, n: int) -> np.ndarray:
+        key = f"{path}|{n}"
+        if key not in self._rec_cache:
+            self._rec_cache[key] = fit_length(rec, self.sr, n)
+        return self._rec_cache[key]
 
     def _load_recording(self, path) -> np.ndarray | None:
         if not path:
@@ -337,7 +387,7 @@ def _block_frames(sr: int) -> int:
 
 
 def build_censored_audio(src_media: Path, out_audio: Path, hits: list[dict], *,
-                         duck_db=-30.0, fade_ms=30, margin_ms=80) -> None:
+                         duck_db=DUCK_DB, fade_ms=FADE_MS, margin_ms=MARGIN_MS) -> None:
     src_media, out_audio = Path(src_media), Path(out_audio)
     info = _probe(src_media)
     sr, ch = info["sr"], info["ch"]
@@ -444,7 +494,7 @@ def render_preview(src_media: Path, hit: dict, out_wav: Path, *, censored: bool,
         raise AudioError("Fant ingen lyd på det tidspunktet")
     if censored:
         shift = int(round(d0 * sr))
-        plan = _Plan([hit], sr, duck_db=-30.0, fade_ms=30, margin_ms=80, shift=shift)
+        plan = _Plan([hit], sr, duck_db=DUCK_DB, fade_ms=FADE_MS, margin_ms=MARGIN_MS, shift=shift)
         if plan.needs_levels:
             power = _Power(sr)
             power.add_block(data)

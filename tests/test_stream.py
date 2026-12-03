@@ -10,6 +10,8 @@ import wave
 import numpy as np
 import pytest
 
+from app import audio
+
 from app import stream
 from app.stream import CensorPlan, Source, StreamError, censor_segment, _adts_frames
 from hls_util import (N_SEGMENTS, SR, TS_CLOCK, audio_pts, best_lag, decode_audio, mag_at,
@@ -133,7 +135,7 @@ def test_audio_base_is_first_audio_pts(hls):
 # ------------------------------------------------------------------ CensorPlan
 def test_plan_touches_basic_interval():
     plan = CensorPlan([{"start": 10.0, "end": 10.5, "replacement": "beep"}], "v")
-    extra = (stream.MARGIN_MS + stream.FADE_MS) / 1000 + 0.02       # 0,13 s
+    extra = (stream.MARGIN_MS + stream.FADE_MS + audio.BEEP_MIN_MS / 2) / 1000 + 0.02   # 0,12 s
     assert plan.touches(10.0, 10.2)
     assert plan.touches(8.0, 10.0 - extra + 0.01)                   # akkurat innenfor marginen
     assert not plan.touches(8.0, 10.0 - extra - 0.01)
@@ -168,17 +170,14 @@ def write_wav(path, seconds, hz=2000.0, sr=48000):
     return path
 
 
-def test_plan_touches_extended_for_recording(tmp_path):
+def test_plan_recording_not_extended_beyond_word(tmp_path):
+    """Opptak presses til ordets lengde, så de påvirker samme intervall som pip."""
     rec = write_wav(tmp_path / "rec.wav", 2.0)
     hit = {"start": 10.0, "end": 10.5, "replacement": "recording", "recording_path": str(rec)}
-    plan = CensorPlan([hit], "v")
-    # opptaket sentreres på ordet og er 2 s langt: ±1 s + fade + slakk rundt senter (10,25)
-    lo, hi = 10.0 - (1.0 + 0.030 + 0.05), 10.5 + (1.0 + 0.030 + 0.05)
-    assert plan.touches(lo + 0.01, lo + 0.02) and not plan.touches(lo - 0.5, lo - 0.01)
-    assert plan.touches(hi - 0.02, hi - 0.01) and not plan.touches(hi + 0.01, hi + 0.5)
-    # samme treff som pip har bare ~0,13 s slakk
-    beep = CensorPlan([{**hit, "replacement": "beep"}], "v")
-    assert not beep.touches(9.0, 9.5) and plan.touches(9.0, 9.5)
+    plan, beep = CensorPlan([hit], "v"), CensorPlan([{**hit, "replacement": "beep"}], "v")
+    for t0, t1 in ((9.0, 9.5), (9.8, 9.9), (10.6, 10.7), (11.0, 11.5)):
+        assert plan.touches(t0, t1) == beep.touches(t0, t1)
+    assert not plan.touches(9.0, 9.5)
 
 
 def test_plan_recording_missing_file_falls_back_to_default_margin(tmp_path):

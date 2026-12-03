@@ -36,7 +36,7 @@ PROBE = ["-probesize", "64M", "-analyzeduration", "30M"]
 AAC_FRAME = 1024
 AAC_ENCODER_DELAY = 1024       # ffmpeg sin aac-koder legger inn 1024 samples forsinkelse
 AUDIO_BITRATE = "192k"
-DUCK_DB, FADE_MS, MARGIN_MS = -30.0, 30.0, 80.0
+DUCK_DB, FADE_MS, MARGIN_MS = audio.DUCK_DB, audio.FADE_MS, audio.MARGIN_MS
 SAFE_MARGIN_S = 3.0          # biter må slutte så langt før grensen for ferdig behandlet lyd
 
 
@@ -264,17 +264,10 @@ class CensorPlan:
         self.safe_until = safe_until   # None = hele programmet er behandlet
         self._recs: dict = {}
         self._iv = []
-        rec_len = {}
         for h in self.hits:
-            extra = (MARGIN_MS + FADE_MS) / 1000.0 + 0.02
-            if h.get("replacement") == "recording" and h.get("recording_path"):
-                p = str(h["recording_path"])
-                if p not in rec_len:
-                    try:
-                        rec_len[p] = len(audio._decode_mono(Path(p), 48000)) / 48000.0
-                    except Exception:
-                        rec_len[p] = 0.0
-                extra = max(extra, rec_len[p] / 2 + FADE_MS / 1000.0 + 0.05)
+            # Demping og innsatt lyd holder seg innenfor ordet ± margin + fade (opptak
+            # presses til ordets lengde); korte ord får minst BEEP_MIN_MS sentrert.
+            extra = (MARGIN_MS + FADE_MS + audio.BEEP_MIN_MS / 2) / 1000.0 + 0.02
             self._iv.append((h["start"] - extra, max(h["end"], h["start"]) + extra))
 
     def ready(self, t_end: float) -> bool:

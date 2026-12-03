@@ -86,8 +86,10 @@ def test_silence_ducks_to_minus_30_db_and_preserves_format(media, tmp_path):
     # utenfor hullet er lyden uendret (AAC-kvantisering gir små avvik)
     for lo, hi in [(0.3, 2.5), (3.7, 5.7)]:
         assert abs(db(rms(seg(b, lo, hi))) - db(rms(seg(a, lo, hi)))) < 0.7
-    # marginen (80 ms) er også dempet
-    assert db(rms(seg(b, 2.93, 3.0))) - db(rms(seg(a, 2.93, 3.0))) < -25
+    # den smale marginen (25 ms) er dempet, men ordene rundt er urørt
+    assert db(rms(seg(b, 2.978, 2.998))) - db(rms(seg(a, 2.978, 2.998))) < -20
+    assert abs(db(rms(seg(b, 2.85, 2.955))) - db(rms(seg(a, 2.85, 2.955)))) < 0.7
+    assert abs(db(rms(seg(b, 3.445, 3.6))) - db(rms(seg(a, 3.445, 3.6)))) < 0.7
 
 
 def test_beep_is_1khz_and_level_matched(media, tmp_path):
@@ -115,9 +117,9 @@ def test_beep_lasts_about_as_long_as_the_word(media, tmp_path):
         return f[(hz > 950) & (hz < 1050)].sum() / (f.sum() + 1e-12)
     assert tone(3.05, 3.35) > 0.8                       # pip mens ordet varer
     assert tone(2.93, 2.99) < 0.2 and tone(3.41, 3.47) < 0.2   # ikke i marginene
-    # men marginene er fortsatt dempet
+    # men den smale marginen er fortsatt dempet
     a = decode(media)
-    assert db(rms(seg(b, 2.93, 2.99))) - db(rms(seg(a, 2.93, 2.99))) < -20
+    assert db(rms(seg(b, 2.978, 2.998))) - db(rms(seg(a, 2.978, 2.998))) < -20
 
 
 def test_very_short_word_gets_minimum_beep(media, tmp_path):
@@ -126,35 +128,49 @@ def test_very_short_word_gets_minimum_beep(media, tmp_path):
     assert abs(peak_freq(seg(b, 2.97, 3.05)) - 1000) < 30   # ca. 120 ms, sentrert på ordet
 
 
-def test_recording_centered_and_longer_than_hit_extends_duck(media, tmp_path):
+def test_recording_is_squeezed_to_the_word_and_never_extends_duck(media, tmp_path):
+    """Et opptak lengre enn ordet presses til ordets lengde (samme tonehøyde) og
+    legges nøyaktig over ordet; lyden før og etter ordet er urørt."""
     rec = tmp_path / "rec.wav"
     ff("-f", "lavfi", "-i", "sine=f=600:d=0.6:r=48000", "-af", "volume=0.5", "-ac", "1", rec)
-    hit = dict(start=3.0, end=3.2, replacement="recording", recording_path=rec)
+    hit = dict(start=3.0, end=3.25, replacement="recording", recording_path=rec)
     out = build(media, tmp_path, [hit])
     a, b = decode(media), decode(out)
-    center = 3.1
-    mid = seg(b, center - 0.2, center + 0.2)
-    assert abs(peak_freq(mid) - 600) < 15
-    # opptaket (0.6 s) er ikke klippet: lyd ved begge ender, og hullet er utvidet
-    for t in (center - 0.27, center + 0.27):
-        assert abs(peak_freq(seg(b, t - 0.02, t + 0.02)) - 600) < 60
-    # hullet er utvidet til opptakets lengde (0.6 s): tonen dominerer helt ut til kantene,
-    # og rett utenfor (før fade) er originalen urørt
-    assert abs(db(rms(seg(b, 2.70, 2.75))) - db(rms(seg(a, 2.70, 2.75)))) < 0.7
-    assert abs(peak_freq(seg(b, 2.81, 2.86)) - 600) < 30
-    assert abs(peak_freq(seg(b, 3.34, 3.39)) - 600) < 30
-    # utenfor opptaket er originalen urørt
-    assert abs(db(rms(seg(b, 3.6, 5.5))) - db(rms(seg(a, 3.6, 5.5)))) < 0.7
+    assert abs(peak_freq(seg(b, 3.03, 3.22)) - 600) < 25          # tonehøyden bevart
+    # urørt rett utenfor margin + fade
+    assert abs(db(rms(seg(b, 2.85, 2.955))) - db(rms(seg(a, 2.85, 2.955)))) < 0.7
+    assert abs(db(rms(seg(b, 3.295, 3.5))) - db(rms(seg(a, 3.295, 3.5)))) < 0.7
 
+
+def test_short_recording_is_stretched_to_the_word(media, tmp_path):
+    rec = tmp_path / "rec.wav"
+    ff("-f", "lavfi", "-i", "sine=f=600:d=0.15:r=48000", "-af", "volume=0.5", "-ac", "1", rec)
+    out = build(media, tmp_path, [dict(start=3.0, end=3.5, replacement="recording", recording_path=rec)])
+    b = decode(out)
+    for lo in (3.05, 3.2, 3.38):                                   # tonen fyller hele ordet
+        assert abs(peak_freq(seg(b, lo, lo + 0.08)) - 600) < 40
+
+
+def test_fit_length_exact_and_pitch_preserved():
+    sr = 48000
+    t = np.arange(int(0.8 * sr)) / sr
+    x = (0.4 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    for n in (int(0.3 * sr), int(0.8 * sr), int(1.4 * sr)):
+        y = audio.fit_length(x, sr, n)
+        assert len(y) == n
+        f = np.abs(np.fft.rfft(y * np.hanning(n)))
+        assert abs(np.argmax(f) * sr / n - 440) < 10
 
 def test_close_hits_merge_and_many_hits(media, tmp_path):
     hits = [dict(start=1.0, end=1.2, replacement="silence"),
-            dict(start=1.3, end=1.5, replacement="silence"),   # nær: slås sammen
+            dict(start=1.22, end=1.4, replacement="silence"),  # nesten inntil: slås sammen
+            dict(start=2.0, end=2.2, replacement="silence"),
+            dict(start=2.3, end=2.5, replacement="silence"),   # 100 ms mellom: ordet mellom beholdes
             dict(start=4.0, end=4.3, replacement="beep")]
     out = build(media, tmp_path, hits)
     a, b = decode(media), decode(out)
-    # mellomrommet mellom de to første treffene er også dempet
-    assert db(rms(seg(b, 1.22, 1.28))) - db(rms(seg(a, 1.22, 1.28))) < -25
+    assert db(rms(seg(b, 1.195, 1.225))) - db(rms(seg(a, 1.195, 1.225))) < -25
+    assert abs(db(rms(seg(b, 2.243, 2.257))) - db(rms(seg(a, 2.243, 2.257)))) < 1.5
     assert abs(peak_freq(seg(b, 4.0, 4.3)) - 1000) < 20
 
 

@@ -89,6 +89,34 @@ def _cat_key(c: str | None) -> str:
     return (c or "").strip().casefold()
 
 
+ALIGN_CACHE_VERSION = 2
+# Justerte grenser ligger tett på ordet; forced alignment setter ofte starten litt
+# sent (særlig ved «sj»/«f»-lyder) og slutten litt tidlig.
+ALIGNED_PRE_S, ALIGNED_POST_S = 0.04, 0.02
+
+
+def estimate_word_s(word: str) -> float:
+    """Omtrentlig talelengde for et ord (brukes når finjusteringen ikke lyktes)."""
+    n = len(re.sub(r"[^\wæøå]", "", (word or "").lower()))
+    return min(max(0.07 * n + 0.08, 0.18), 0.75)
+
+
+def word_bounds(hit: dict, cached: dict | None) -> tuple[float, float]:
+    """Grensene som sensureres: bare selve ordet.
+
+    Finjustert: justerte grenser med litt slakk. Ikke finjustert: Whispers ordslutt
+    er ganske presis, mens starten ofte er altfor tidlig og ordet altfor langt (til
+    og med flere sekunder) – da regnes en realistisk lengde bakover fra slutten."""
+    if cached and cached.get("aligned"):
+        return (round(max(0.0, cached["start"] - ALIGNED_PRE_S), 3),
+                round(cached["end"] + ALIGNED_POST_S, 3))
+    ws = float((cached or {}).get("whisper_start", hit["start"]))
+    we = float((cached or {}).get("whisper_end", hit["end"]))
+    est = estimate_word_s(hit.get("word") or hit.get("norm") or "")
+    start = max(ws, we - est)
+    return round(max(0.0, start), 3), round(we + 0.03, 3)
+
+
 def resolve_replacement(hit: dict, words_by_name: Mapping[str, dict], data_dir: Path,
                         mode: str = "word", recordings: Sequence[dict] | None = None,
                         program_id: str | None = None) -> dict:
@@ -417,8 +445,10 @@ class JobRunner:
         pdir = program_dir(self.data_dir, pid)
         cache_file = pdir / "align.json"
         try:
-            cache = json.loads(cache_file.read_text())
-        except (OSError, ValueError):
+            doc = json.loads(cache_file.read_text())
+            # Eldre format (uten versjon) lagret ferdig utvidede tider – forkastes.
+            cache = doc.get("hits", {}) if doc.get("version") == ALIGN_CACHE_VERSION else {}
+        except (OSError, ValueError, AttributeError):
             cache = {}
         key = lambda h: f"{float(h['start']):.3f}|{h.get('norm') or h.get('word')}"
         todo = [h for h in found if key(h) not in cache]
@@ -433,19 +463,18 @@ class JobRunner:
                     self._stage(pid, "matching")
                 refined = self.m.align.refine_hits(wav, transcript, todo)
                 for h, r in zip(todo, refined):
-                    # Justerte grenser ligger tett på ordet (ofte litt sen start og
-                    # tidlig slutt), så legg på litt ekstra slakk.
-                    pad = 0.06 if r.get("aligned") else 0.0
-                    cache[key(h)] = {"start": round(max(0.0, r["start"] - pad), 3),
-                                     "end": round(r["end"] + pad, 3),
-                                     "aligned": bool(r.get("aligned"))}
-                cache_file.write_text(json.dumps(cache))
+                    cache[key(h)] = {"start": r["start"], "end": r["end"],
+                                     "aligned": bool(r.get("aligned")),
+                                     "whisper_start": r.get("whisper_start", h["start"]),
+                                     "whisper_end": r.get("whisper_end", h["end"])}
+                cache_file.write_text(json.dumps({"version": ALIGN_CACHE_VERSION, "hits": cache}))
             except Exception:
                 log.exception("Finjustering av tidskoder feilet for %s – bruker Whisper-tidene", pid)
         out = []
         for h in found:
             c = cache.get(key(h))
-            out.append({**h, "start": c["start"], "end": c["end"]} if c else h)
+            start, end = word_bounds(h, c)
+            out.append({**h, "start": start, "end": end})
         return out
 
     def _match_and_build(self, pid: str, build: int | None = None,
