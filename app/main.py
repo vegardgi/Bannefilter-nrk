@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from .db import MATCH_TYPES, REPLACEMENTS, Database
+from .db import MATCH_TYPES, REPLACEMENT_MODES, REPLACEMENTS, Database, clean_category
 from .jobs import (JobRunner, Modules, is_nrk_error, program_dir, recording_path, resolve_replacement,
                    words_index)
 
@@ -66,6 +66,7 @@ class WordIn(BaseModel):
     replacement: Literal["beep", "silence", "recording"] = "beep"
     recording_id: int | None = None
     enabled: bool = True
+    category: str | None = None
 
 
 class WordPatch(BaseModel):
@@ -74,6 +75,16 @@ class WordPatch(BaseModel):
     replacement: Literal["beep", "silence", "recording"] | None = None
     recording_id: int | None = None
     enabled: bool | None = None
+    category: str | None = None
+
+
+class RecordingPatch(BaseModel):
+    name: str | None = None
+    category: str | None = None
+
+
+class SettingsPatch(BaseModel):
+    replacement_mode: str | None = None
 
 
 def create_app(data_dir: Path | str | None = None,
@@ -154,8 +165,16 @@ def create_app(data_dir: Path | str | None = None,
             "backend": (doc or {}).get("backend"),
         }
 
-    def hit_out(h: dict, idx: Mapping[str, dict], ddir: Path) -> dict:
-        r = resolve_replacement(h, idx, ddir)
+    def repl_ctx(db: Database) -> tuple[dict, str, list[dict]]:
+        """Alt resolve_replacement trenger – samme valg som sensurplanen."""
+        return words_index(db.list_words()), db.get_replacement_mode(), db.list_recordings()
+
+    def resolve(h: dict, ctx: tuple[dict, str, list[dict]], ddir: Path) -> dict:
+        idx, mode, recs = ctx
+        return resolve_replacement(h, idx, ddir, mode, recs, h["program_id"])
+
+    def hit_out(h: dict, ctx: tuple[dict, str, list[dict]], ddir: Path) -> dict:
+        r = resolve(h, ctx, ddir)
         return {
             "id": h["id"], "program_id": h["program_id"], "word": h["word"], "rule": h["rule"],
             "start": h["start"], "end": h["end"], "enabled": h["enabled"], "context": h["context"],
@@ -163,10 +182,11 @@ def create_app(data_dir: Path | str | None = None,
         }
 
     def word_out(w: dict) -> dict:
-        return {k: w[k] for k in ("id", "word", "match", "replacement", "recording_id", "enabled")}
+        return {k: w[k] for k in ("id", "word", "match", "replacement", "recording_id", "enabled", "category")}
 
     def recording_out(r: dict) -> dict:
         return {"id": r["id"], "name": r["name"], "duration_s": r["duration_s"],
+                "category": r.get("category"),
                 "url": f"/media/recordings/{r['id']}.wav"}
 
     def get_program_or_404(db: Database, pid: str) -> dict:
@@ -242,8 +262,8 @@ def create_app(data_dir: Path | str | None = None,
     def list_hits(pid: str, request: Request) -> list[dict]:
         db, _, ddir = st(request)
         get_program_or_404(db, pid)
-        idx = words_index(db.list_words())
-        return [hit_out(h, idx, ddir) for h in db.list_hits(pid)]
+        ctx = repl_ctx(db)
+        return [hit_out(h, ctx, ddir) for h in db.list_hits(pid)]
 
     @app.patch("/api/hits/{hit_id}")
     def patch_hit(hit_id: int, body: HitPatch, request: Request) -> dict:
@@ -251,8 +271,7 @@ def create_app(data_dir: Path | str | None = None,
         h = db.set_hit_enabled(hit_id, body.enabled)
         if not h:
             raise HTTPException(404, "Fant ikke treffet.")
-        idx = words_index(db.list_words())
-        return hit_out(h, idx, ddir)
+        return hit_out(h, repl_ctx(db), ddir)
 
     @app.get("/api/programs/{pid}/hits/{hit_id}/preview")
     def preview_hit(pid: str, hit_id: int, request: Request, censored: int = 1) -> FileResponse:
@@ -260,8 +279,7 @@ def create_app(data_dir: Path | str | None = None,
         h = db.get_hit(hit_id)
         if not h or h["program_id"] != pid:
             raise HTTPException(404, "Fant ikke treffet.")
-        idx = words_index(db.list_words())
-        r = resolve_replacement(h, idx, ddir)
+        r = resolve(h, repl_ctx(db), ddir)
         hit = {"start": h["start"], "end": h["end"], "replacement": r["replacement"],
                "recording_path": r["recording_path"]}
         fd, tmp = tempfile.mkstemp(suffix=".wav", prefix="preview-")
@@ -280,6 +298,29 @@ def create_app(data_dir: Path | str | None = None,
                             background=BackgroundTask(os.unlink, tmp),
                             headers={"Cache-Control": "no-store"})
 
+    # ----------------------------------------------------------- innstillinger
+    @app.get("/api/settings")
+    def get_settings(request: Request) -> dict:
+        db, _, _ = st(request)
+        return {"replacement_mode": db.get_replacement_mode()}
+
+    @app.patch("/api/settings")
+    def patch_settings(body: SettingsPatch, request: Request) -> dict:
+        db, _, _ = st(request)
+        if body.replacement_mode is not None:
+            if body.replacement_mode not in REPLACEMENT_MODES:
+                raise HTTPException(400, "Ugyldig erstatningsmodus. Velg «word» (per ord), "
+                                         "«category» (per type) eller «random» (tilfeldig).")
+            if body.replacement_mode != db.get_replacement_mode():
+                db.set_replacement_mode(body.replacement_mode)
+                db.mark_all_dirty()
+        return {"replacement_mode": db.get_replacement_mode()}
+
+    @app.get("/api/categories")
+    def list_categories(request: Request) -> list[str]:
+        db, _, _ = st(request)
+        return db.categories()
+
     # ----------------------------------------------------------- ordliste
     @app.get("/api/wordlist")
     def list_words(request: Request) -> list[dict]:
@@ -296,7 +337,8 @@ def create_app(data_dir: Path | str | None = None,
         if db.find_word(word):
             raise HTTPException(409, f"«{word}» står allerede i ordlisten.")
         w = db.add_word(word, body.match, body.replacement,
-                        body.recording_id if body.replacement == "recording" else None, body.enabled)
+                        body.recording_id if body.replacement == "recording" else None, body.enabled,
+                        body.category)
         db.mark_all_dirty()
         return word_out(w)
 
@@ -307,6 +349,8 @@ def create_app(data_dir: Path | str | None = None,
         if not cur:
             raise HTTPException(404, "Fant ikke ordet.")
         fields = body.model_dump(exclude_unset=True)
+        if "category" in fields:
+            fields["category"] = clean_category(fields["category"])
         if "word" in fields:
             fields["word"] = (fields["word"] or "").strip()
             if not fields["word"]:
@@ -341,10 +385,11 @@ def create_app(data_dir: Path | str | None = None,
         return [recording_out(r) for r in db.list_recordings()]
 
     @app.post("/api/recordings")
-    def add_recording(request: Request, file: UploadFile = File(...), name: str = Form("")) -> dict:
+    def add_recording(request: Request, file: UploadFile = File(...), name: str = Form(""),
+                      category: str = Form("")) -> dict:
         db, _, ddir = st(request)
         name = name.strip() or "Opptak"
-        rec_id = db.add_recording(name)
+        rec_id = db.add_recording(name, category)
         suffix = Path(file.filename or "").suffix.lower()
         if suffix not in (".webm", ".mp4", ".m4a", ".ogg", ".wav", ".mp3", ".aac", ".caf"):
             suffix = ".webm" if "webm" in (file.content_type or "") else ".mp4"
@@ -365,7 +410,28 @@ def create_app(data_dir: Path | str | None = None,
         finally:
             upload.unlink(missing_ok=True)
         db.set_recording_duration(rec_id, duration)
+        if db.get_replacement_mode() != "word":
+            db.mark_all_dirty()  # nytt opptak kan endre hvilke som velges
         return recording_out(db.get_recording(rec_id))
+
+    @app.patch("/api/recordings/{rec_id}")
+    def patch_recording(rec_id: int, body: RecordingPatch, request: Request) -> dict:
+        db, _, _ = st(request)
+        cur = db.get_recording(rec_id)
+        if not cur:
+            raise HTTPException(404, "Fant ikke opptaket.")
+        fields = body.model_dump(exclude_unset=True)
+        if "name" in fields:
+            fields["name"] = (fields["name"] or "").strip()
+            if not fields["name"]:
+                raise HTTPException(400, "Opptaket må ha et navn.")
+        if "category" in fields:
+            fields["category"] = clean_category(fields["category"])
+        r = db.update_recording(rec_id, **fields)
+        if "category" in fields and fields["category"] != cur.get("category") \
+                and db.get_replacement_mode() == "category":
+            db.mark_all_dirty()
+        return recording_out(r)
 
     @app.delete("/api/recordings/{rec_id}")
     def delete_recording(rec_id: int, request: Request) -> dict:
@@ -374,7 +440,7 @@ def create_app(data_dir: Path | str | None = None,
         if not db.delete_recording(rec_id):
             raise HTTPException(404, "Fant ikke opptaket.")
         recording_path(ddir, rec_id).unlink(missing_ok=True)
-        if used:
+        if used or db.get_replacement_mode() != "word":
             db.mark_all_dirty()
         return {"ok": True}
 
@@ -533,6 +599,7 @@ def _cleanup_loop(stop: threading.Event, db, runner, ddir, streamer) -> None:
 def _seed_wordlist(db: Database, mods: Modules) -> None:
     """Fyller ordlisten fra matcher.DEFAULT_WORDLIST ved første oppstart."""
     if db.get_meta("wordlist_seeded"):
+        _fill_categories(db, mods)
         return
     try:
         entries = list(mods.matcher.DEFAULT_WORDLIST)
@@ -542,6 +609,20 @@ def _seed_wordlist(db: Database, mods: Modules) -> None:
         return
     db.seed_words(entries)
     db.set_meta("wordlist_seeded", "1")
+    db.set_meta("categories_seeded", "1")
+
+
+def _fill_categories(db: Database, mods: Modules) -> None:
+    """Migrering: ord i en eldre database uten type får standardtypen (én gang)."""
+    if db.get_meta("categories_seeded"):
+        return
+    try:
+        entries = list(mods.matcher.DEFAULT_WORDLIST)
+    except Exception:
+        log.warning("Kunne ikke laste standard-ordlisten for typer.", exc_info=True)
+        return
+    db.fill_missing_categories(entries)
+    db.set_meta("categories_seeded", "1")
 
 
 app = create_app()

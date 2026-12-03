@@ -16,6 +16,8 @@ from typing import Any, Iterator
 
 MATCH_TYPES = ("stem", "exact", "allow")
 REPLACEMENTS = ("beep", "silence", "recording")
+REPLACEMENT_MODES = ("word", "category", "random")
+DEFAULT_REPLACEMENT_MODE = "word"
 STATUSES = (
     "queued",
     "fetching",
@@ -37,7 +39,8 @@ CREATE TABLE IF NOT EXISTS recordings (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT NOT NULL,
     duration_s REAL NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    category   TEXT
 );
 CREATE TABLE IF NOT EXISTS words (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,7 +48,8 @@ CREATE TABLE IF NOT EXISTS words (
     match        TEXT NOT NULL DEFAULT 'stem',
     replacement  TEXT NOT NULL DEFAULT 'beep',
     recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,
-    enabled      INTEGER NOT NULL DEFAULT 1
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    category     TEXT
 );
 CREATE TABLE IF NOT EXISTS programs (
     id         TEXT PRIMARY KEY,
@@ -83,6 +87,12 @@ CREATE INDEX IF NOT EXISTS hits_program ON hits(program_id, start);
 """
 
 
+def clean_category(value: str | None) -> str | None:
+    """Tom type (None, tom streng, bare mellomrom) lagres som NULL."""
+    v = (value or "").strip()
+    return v or None
+
+
 def hit_key(start: float, word: str) -> tuple[float, str]:
     """Nøkkel for å kjenne igjen «samme» treff etter ny matching."""
     return (round(float(start), 2), (word or "").strip().lower())
@@ -102,6 +112,14 @@ class Database:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Legger til kolonner som eldre databaser mangler."""
+        for table, col, decl in (("words", "category", "TEXT"), ("recordings", "category", "TEXT")):
+            cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         with self._lock:
@@ -145,6 +163,22 @@ class Database:
             (key, value),
         )
 
+    def get_replacement_mode(self) -> str:
+        mode = self.get_meta("replacement_mode")
+        return mode if mode in REPLACEMENT_MODES else DEFAULT_REPLACEMENT_MODE
+
+    def set_replacement_mode(self, mode: str) -> None:
+        self.set_meta("replacement_mode", mode)
+
+    def categories(self) -> list[str]:
+        """Typer som er i bruk (ord og opptak), sortert uten hensyn til store/små bokstaver."""
+        rows = self._all("SELECT category FROM words WHERE category IS NOT NULL AND category<>'' "
+                         "UNION SELECT category FROM recordings WHERE category IS NOT NULL AND category<>''")
+        seen: dict[str, str] = {}
+        for r in rows:
+            seen.setdefault(r["category"].casefold(), r["category"])
+        return sorted(seen.values(), key=str.casefold)
+
     # ----------------------------------------------------------- wordlist
     @staticmethod
     def _word(row: dict) -> dict:
@@ -163,16 +197,20 @@ class Database:
         return self._word(row) if row else None
 
     def add_word(self, word: str, match: str = "stem", replacement: str = "beep",
-                 recording_id: int | None = None, enabled: bool = True) -> dict:
+                 recording_id: int | None = None, enabled: bool = True,
+                 category: str | None = None) -> dict:
         cur = self._exec(
-            "INSERT INTO words(word, match, replacement, recording_id, enabled) VALUES(?,?,?,?,?)",
-            (word.strip(), match, replacement, recording_id, int(enabled)),
+            "INSERT INTO words(word, match, replacement, recording_id, enabled, category) "
+            "VALUES(?,?,?,?,?,?)",
+            (word.strip(), match, replacement, recording_id, int(enabled), clean_category(category)),
         )
         return self.get_word(cur.lastrowid)  # type: ignore[return-value]
 
     def update_word(self, word_id: int, **fields: Any) -> dict | None:
-        allowed = {"word", "match", "replacement", "recording_id", "enabled"}
+        allowed = {"word", "match", "replacement", "recording_id", "enabled", "category"}
         sets = {k: v for k, v in fields.items() if k in allowed}
+        if "category" in sets:
+            sets["category"] = clean_category(sets["category"])
         if "enabled" in sets:
             sets["enabled"] = int(bool(sets["enabled"]))
         if "word" in sets:
@@ -189,9 +227,25 @@ class Database:
         with self.tx() as c:
             for e in entries:
                 c.execute(
-                    "INSERT OR IGNORE INTO words(word, match, replacement) VALUES(?,?, 'beep')",
-                    (str(e["word"]).strip(), e.get("match", "stem")),
+                    "INSERT OR IGNORE INTO words(word, match, replacement, category) "
+                    "VALUES(?,?, 'beep', ?)",
+                    (str(e["word"]).strip(), e.get("match", "stem"), clean_category(e.get("category"))),
                 )
+
+    def fill_missing_categories(self, entries: list[dict]) -> int:
+        """Fyller inn type for ord uten type som finnes i standardlisten (migrering)."""
+        n = 0
+        with self.tx() as c:
+            for e in entries:
+                cat = clean_category(e.get("category"))
+                if not cat:
+                    continue
+                n += c.execute(
+                    "UPDATE words SET category=? WHERE word=? COLLATE NOCASE "
+                    "AND (category IS NULL OR category='')",
+                    (cat, str(e["word"]).strip()),
+                ).rowcount
+        return n
 
     # --------------------------------------------------------- recordings
     def list_recordings(self) -> list[dict]:
@@ -200,12 +254,21 @@ class Database:
     def get_recording(self, rec_id: int) -> dict | None:
         return self._one("SELECT * FROM recordings WHERE id=?", (rec_id,))
 
-    def add_recording(self, name: str) -> int:
+    def add_recording(self, name: str, category: str | None = None) -> int:
         cur = self._exec(
-            "INSERT INTO recordings(name, duration_s, created_at) VALUES(?, 0, ?)",
-            (name, time.time()),
+            "INSERT INTO recordings(name, duration_s, created_at, category) VALUES(?, 0, ?, ?)",
+            (name, time.time(), clean_category(category)),
         )
         return int(cur.lastrowid)
+
+    def update_recording(self, rec_id: int, **fields: Any) -> dict | None:
+        sets = {k: v for k, v in fields.items() if k in {"name", "category"}}
+        if "category" in sets:
+            sets["category"] = clean_category(sets["category"])
+        if sets:
+            cols = ", ".join(f"{k}=?" for k in sets)
+            self._exec(f"UPDATE recordings SET {cols} WHERE id=?", (*sets.values(), rec_id))
+        return self.get_recording(rec_id)
 
     def set_recording_duration(self, rec_id: int, duration_s: float) -> None:
         self._exec("UPDATE recordings SET duration_s=? WHERE id=?", (float(duration_s), rec_id))

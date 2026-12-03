@@ -10,6 +10,7 @@ så ombygging (ny ordliste, av/på-valg) ikke krever ny transkribering.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import logging
@@ -20,7 +21,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from .db import Database
 
@@ -78,9 +79,39 @@ def word_key(word: str) -> str:
     return re.sub(r"[^\w]", "", (word or "").lower())
 
 
-def resolve_replacement(hit: dict, words_by_name: Mapping[str, dict], data_dir: Path) -> dict:
-    """Erstatning for et treff, avledet av ordliste-ordet som traff (hit.rule)."""
+def _stable_index(program_id: str, start: float, word: str, n: int) -> int:
+    """Deterministisk (på tvers av kall og prosesser) valg blant n kandidater."""
+    key = f"{program_id}|{round(float(start), 2):.2f}|{(word or '').strip().lower()}"
+    return int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:8], "big") % n
+
+
+def _cat_key(c: str | None) -> str:
+    return (c or "").strip().casefold()
+
+
+def resolve_replacement(hit: dict, words_by_name: Mapping[str, dict], data_dir: Path,
+                        mode: str = "word", recordings: Sequence[dict] | None = None,
+                        program_id: str | None = None) -> dict:
+    """Erstatning for et treff.
+
+    mode "word": ordliste-ordet som traff (hit.rule) bestemmer (pip/stillhet/opptak).
+    mode "category": et opptak med samme type som ordet; flere i typen velges stabilt tilfeldig.
+    mode "random": et stabilt tilfeldig av alle opptakene.
+    Finnes ingen aktuelle opptak (med fil), brukes ordets egen erstatning."""
     word = words_by_name.get(word_key(hit.get("rule") or hit.get("word") or ""))
+    rec_id = None
+    if mode in ("category", "random") and recordings:
+        usable = sorted((r for r in recordings if recording_path(data_dir, r["id"]).exists()),
+                        key=lambda r: r["id"])
+        if mode == "category":
+            cat = _cat_key(word.get("category") if word else None)
+            usable = [r for r in usable if cat and _cat_key(r.get("category")) == cat]
+        if usable:
+            pid = program_id if program_id is not None else (hit.get("program_id") or "")
+            pick = usable[_stable_index(pid, hit["start"], hit.get("word") or "", len(usable))]
+            rec_id = pick["id"]
+            return {"replacement": "recording", "recording_id": rec_id,
+                    "recording_path": recording_path(data_dir, rec_id)}
     replacement = word["replacement"] if word else "beep"
     rec_id = word["recording_id"] if word else None
     rec_path = None
@@ -447,11 +478,13 @@ class JobRunner:
         if not partial:
             self._stage(pid, "building")
         idx = words_index(words)
+        mode = self.db.get_replacement_mode()
+        recs = self.db.list_recordings()
         plan = []
         for h in hits:
             if not h["enabled"]:
                 continue
-            r = resolve_replacement(h, idx, self.data_dir)
+            r = resolve_replacement(h, idx, self.data_dir, mode, recs, pid)
             plan.append({"start": h["start"], "end": h["end"], "word": h["word"],
                          "replacement": r["replacement"],
                          "recording_path": str(r["recording_path"]) if r["recording_path"] else None})

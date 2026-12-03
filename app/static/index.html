@@ -56,6 +56,21 @@
     </div>
   </section>
 
+  <section class="card" aria-labelledby="h-mode">
+    <h2 id="h-mode">Erstatning</h2>
+    <p class="muted small">Hvordan dine egne opptak brukes. Gjelder alle programmer.</p>
+    <fieldset id="mode-group" class="modes">
+      <legend class="sr-only">Hvordan egne opptak brukes</legend>
+      <label class="mode"><input type="radio" name="mode" value="word">
+        <span><b>Per ord</b><small>hvert banneord har sitt eget valg i ordlisten</small></span></label>
+      <label class="mode"><input type="radio" name="mode" value="category">
+        <span><b>Per type</b><small>samme type banneord får samme opptak (flere opptak i en type brukes om hverandre)</small></span></label>
+      <label class="mode"><input type="radio" name="mode" value="random">
+        <span><b>Tilfeldig</b><small>et tilfeldig av dine opptak hver gang</small></span></label>
+    </fieldset>
+    <p class="muted small">Ord uten opptak bruker sitt eget valg (pip eller stillhet).</p>
+  </section>
+
   <section class="card" aria-labelledby="h-words">
     <h2 id="h-words">Ordliste</h2>
     <form id="form-word" class="word-add">
@@ -63,6 +78,7 @@
       <select id="word-match" aria-label="Matchtype"></select>
       <select id="word-repl" aria-label="Erstatning"></select>
       <select id="word-rec" aria-label="Opptak" hidden></select>
+      <input id="word-cat" type="text" list="categories" placeholder="Type (f.eks. Skitt)" autocomplete="off" aria-label="Type">
       <button class="btn primary" type="submit">Legg til</button>
     </form>
     <p class="muted small">
@@ -84,6 +100,7 @@
     <form id="rec-save" class="row" hidden>
       <audio id="rec-preview" controls></audio>
       <input id="rec-name" type="text" placeholder="Navn på opptaket" required aria-label="Navn på opptaket">
+      <input id="rec-cat" type="text" list="categories" placeholder="Type (valgfri)" autocomplete="off" aria-label="Type for opptaket">
       <button class="btn primary" type="submit">Last opp</button>
       <button class="btn" type="button" id="rec-discard">Forkast</button>
     </form>
@@ -97,6 +114,7 @@
   </section>
 </main>
 
+<datalist id="categories"></datalist>
 <div id="toast" class="toast" role="status" hidden></div>
 <script type="module" src="/static/app.js"></script>
 </body>

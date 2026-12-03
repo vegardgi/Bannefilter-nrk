@@ -271,7 +271,7 @@ def test_recordings_and_recording_replacement(env):
     assert r.status_code == 200, r.text
     rec = r.json()
     assert rec == {"id": rec["id"], "name": "Pip-meg", "duration_s": 1.25,
-                   "url": f"/media/recordings/{rec['id']}.wav"}
+                   "category": None, "url": f"/media/recordings/{rec['id']}.wav"}
     wav = env.client.get(rec["url"])
     assert wav.status_code == 200 and wav.content == b"RIFFlyd"
     assert not list((env.data / "recordings").glob("*.upload*"))

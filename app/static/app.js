@@ -22,6 +22,7 @@ const state = {
   hits: [],
   words: [],
   recordings: [],
+  mode: "word",       // global erstatningsmodus: word | category | random
   pollTimer: null,
 };
 
@@ -377,10 +378,23 @@ function renderHits() {
       b1.addEventListener("click", () => playPreview(h, false, b1));
       b2.addEventListener("click", () => playPreview(h, true, b2));
       actions.append(b1, b2);
+      if (h.replacement === "recording") {
+        const r = state.recordings.find((x) => x.id === h.recording_id);
+        actions.append(el("span", { class: "repl-note", text: `Erstattes med opptaket «${r ? r.name : "ukjent"}»` }));
+      }
       li.append(tc, el("span", { class: "hit-word", text: h.word }), sw, el("p", { class: "ctx" }, highlight(h.context, h.word)), actions);
       return li;
     })
   );
+}
+
+async function reloadHits() {
+  const p = state.program;
+  if (!p || isBusy(p) || p.status === "error") return;
+  try {
+    const hits = await api(`/api/programs/${encodeURIComponent(p.id)}/hits`);
+    if (state.program && state.program.id === p.id) { state.hits = hits; renderHits(); }
+  } catch { /* ikke kritisk */ }
 }
 
 async function refreshProgram() {
@@ -419,7 +433,41 @@ function recOptions(sel, value) {
 
 async function wordChanged() {
   await loadWords();
+  loadCategories();
   refreshProgram();
+  reloadHits();
+}
+
+async function loadCategories() {
+  try {
+    const cats = await api("/api/categories");
+    $("categories").replaceChildren(...cats.map((c) => el("option", { value: c })));
+  } catch { /* ikke kritisk */ }
+}
+
+// ---------- erstatningsmodus ----------
+async function loadSettings() {
+  try {
+    state.mode = (await api("/api/settings")).replacement_mode;
+  } catch (e) { toast(e.message); }
+  for (const r of document.querySelectorAll("#mode-group input[name=mode]")) r.checked = r.value === state.mode;
+}
+
+function setupMode() {
+  for (const r of document.querySelectorAll("#mode-group input[name=mode]")) {
+    r.addEventListener("change", async () => {
+      if (!r.checked) return;
+      try {
+        const s = await api("/api/settings", { method: "PATCH", json: { replacement_mode: r.value } });
+        state.mode = s.replacement_mode;
+        await refreshProgram();
+        reloadHits();
+      } catch (e) {
+        toast(e.message);
+        loadSettings();
+      }
+    });
+  }
 }
 
 function renderWords() {
@@ -447,7 +495,14 @@ function renderWords() {
       });
       li.append(el("span", { class: "w", text: w.word }), match);
       if (w.match !== "allow") {
-        li.append(repl);
+        const cat = el("input", {
+          type: "text", class: "cat", list: "categories", placeholder: "Type", value: w.category || "",
+          autocomplete: "off", "aria-label": `Type for ${w.word}`,
+        });
+        cat.addEventListener("change", () => {
+          if (cat.value.trim() !== (w.category || "")) patch({ category: cat.value.trim() });
+        });
+        li.append(cat, repl);
         if (w.replacement === "recording") {
           const rec = el("select", { "aria-label": `Opptak for ${w.word}` });
           recOptions(rec, w.recording_id);
@@ -471,11 +526,12 @@ function renderWords() {
 }
 
 function setupWordForm() {
-  const match = $("word-match"), repl = $("word-repl"), rec = $("word-rec");
+  const match = $("word-match"), repl = $("word-repl"), rec = $("word-rec"), cat = $("word-cat");
   fillSelect(match, MATCH_LABEL, "stem");
   fillSelect(repl, REPL_LABEL, "beep");
   const sync = () => {
     repl.hidden = match.value === "allow";
+    cat.hidden = repl.hidden;
     rec.hidden = repl.hidden || repl.value !== "recording";
     if (!rec.hidden) recOptions(rec);
   };
@@ -493,7 +549,7 @@ function setupWordForm() {
       if (recording_id == null) return toast("Ta opp et eget opptak først.");
     }
     try {
-      await api("/api/wordlist", { method: "POST", json: { word, match: match.value, replacement, recording_id } });
+      await api("/api/wordlist", { method: "POST", json: { word, match: match.value, replacement, recording_id, category: cat.value.trim() || null } });
       $("word-new").value = "";
       await wordChanged();
     } catch (e) { toast(e.message); }
@@ -590,6 +646,7 @@ async function uploadRecording(ev) {
   const ext = rec.mime.includes("mp4") ? "m4a" : rec.mime.includes("ogg") ? "ogg" : "webm";
   const fd = new FormData();
   fd.append("name", $("rec-name").value.trim());
+  fd.append("category", $("rec-cat").value.trim());
   fd.append("file", rec.blob, `opptak.${ext}`);
   const btn = ev.submitter;
   if (btn) btn.disabled = true;
@@ -598,8 +655,30 @@ async function uploadRecording(ev) {
     discardRecording();
     toast("Opptaket er lagret.");
     await loadRecordings();
+    loadCategories();
+    await wordChanged();
   } catch (e) { toast(e.message); }
   finally { if (btn) btn.disabled = false; }
+}
+
+function recCategoryInput(r) {
+  const cat = el("input", {
+    type: "text", class: "cat", list: "categories", placeholder: "Type", value: r.category || "",
+    autocomplete: "off", "aria-label": `Type for opptaket ${r.name}`,
+    title: "Brukes når erstatning er satt til «Per type»",
+  });
+  cat.addEventListener("change", async () => {
+    const v = cat.value.trim();
+    if (v === (r.category || "")) return;
+    try {
+      const upd = await api(`/api/recordings/${r.id}`, { method: "PATCH", json: { category: v } });
+      r.category = upd.category;
+      await loadCategories();
+      await refreshProgram();
+      reloadHits();
+    } catch (e) { toast(e.message); cat.value = r.category || ""; }
+  });
+  return cat;
 }
 
 async function loadRecordings() {
@@ -611,6 +690,7 @@ async function loadRecordings() {
       el("li", { class: "rec" },
         el("span", { class: "n", text: r.name }),
         el("span", { class: "muted small", text: r.duration_s ? (r.duration_s < 10 ? r.duration_s.toFixed(1).replace(".", ",") + " s" : fmtTime(r.duration_s)) : "" }),
+        recCategoryInput(r),
         el("audio", { controls: true, preload: "none", src: r.url }),
         el("button", {
           class: "btn small danger", type: "button", text: "Slett", "aria-label": `Slett opptaket ${r.name}`,
@@ -675,6 +755,7 @@ function init() {
   });
   $("btn-rebuild").addEventListener("click", rebuild);
   setupWordForm();
+  setupMode();
   setupRecording();
   $("video").addEventListener("play", stopPreview);
 $("video").addEventListener("error", () => {
@@ -683,7 +764,7 @@ $("video").addEventListener("error", () => {
 });
 if (["localhost", "127.0.0.1", "::1"].includes(location.hostname)) $("airplay-hint").hidden = false;
 
-  Promise.all([loadRecordings(), loadWords(), loadHistory()]).then(async () => {
+  Promise.all([loadRecordings(), loadWords(), loadHistory(), loadSettings(), loadCategories()]).then(async () => {
     // Gjenåpne sist åpnede program, eller et som fortsatt behandles
     const last = tryLoad("lastProgram");
     const progs = state.programs || [];

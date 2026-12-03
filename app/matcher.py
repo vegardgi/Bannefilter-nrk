@@ -12,9 +12,21 @@ _STEMS = ["faen", "fanken", "jævl", "jævel", "helvete", "hælvete", "helsike",
 _EXACT = ["fan", "fæn", "kuk", "kuken", "hora", "pule", "pult", "piss", "søren"]
 _ALLOW = ["pikkolo", "skritt", "pissoar"]
 
+# Type per ord (brukes når erstatning velges «per type»). Unntak har ingen type.
+_CATEGORIES = {
+    "Djevelen": ["faen", "fanken", "fan", "fæn", "jævl", "jævel", "helvete", "hælvete", "helsike",
+                 "satan", "pokker", "søren"],
+    "Kropp": ["fitte", "kukk", "kuk", "kuken", "mørkuk", "hestkuk", "pikk", "ræv", "rasshøl",
+              "pule", "pult", "hore", "hora"],
+    "Skitt": ["dritt", "drit", "piss"],
+    "Engelsk": ["fuck", "føkk", "fakk", "shit", "bitch"],
+    "Annet": ["forbann", "kødd"],
+}
+_CATEGORY_OF = {w: c for c, ws in _CATEGORIES.items() for w in ws}
+
 DEFAULT_WORDLIST: list[dict] = (
-    [{"word": w, "match": "stem"} for w in _STEMS]
-    + [{"word": w, "match": "exact"} for w in _EXACT]
+    [{"word": w, "match": "stem", "category": _CATEGORY_OF.get(w)} for w in _STEMS]
+    + [{"word": w, "match": "exact", "category": _CATEGORY_OF.get(w)} for w in _EXACT]
     + [{"word": w, "match": "allow"} for w in _ALLOW]
 )
 

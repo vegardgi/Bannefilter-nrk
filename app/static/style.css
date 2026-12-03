@@ -132,13 +132,27 @@ video { display: block; width: 100%; max-height: 70vh; background: #000; }
 .switch input:focus-visible + .track { outline: 3px solid var(--accent); outline-offset: 2px; }
 label.inline { display: inline-flex; gap: 8px; align-items: center; font-size: .9rem; color: var(--muted); }
 
+/* Erstatning */
+.modes { border: 0; padding: 0; margin: 8px 0; display: grid; gap: 8px; }
+.mode {
+  display: flex; gap: 12px; align-items: flex-start; padding: 12px; border: 1px solid var(--line);
+  border-radius: 8px; cursor: pointer; background: var(--bg);
+}
+.mode:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.mode input { margin: 4px 0 0; width: 20px; height: 20px; accent-color: var(--accent); flex: none; }
+.mode:has(input:focus-visible) { outline: 3px solid var(--accent); outline-offset: 2px; }
+.mode span { display: grid; gap: 2px; }
+.mode small { color: var(--muted); font-size: .88rem; }
+
 /* Ordliste */
 .word-add { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 .word-add input { flex: 1 1 160px; }
+.word-add #word-cat, .word .cat { flex: 0 1 150px; }
 .word { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
 .word .w { flex: 1 1 120px; font-weight: 600; word-break: break-word; }
 .word.off .w { opacity: .45; text-decoration: line-through; }
 .word select { padding: 6px 8px; }
+.word .cat { padding: 6px 8px; width: 150px; }
 
 /* Opptak */
 .rec-controls { display: flex; gap: 10px; align-items: center; margin: 8px 0; }
@@ -150,6 +164,9 @@ label.inline { display: inline-flex; gap: 8px; align-items: center; font-size: .
 .rec { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
 .rec .n { flex: 1 1 120px; font-weight: 600; }
 .rec audio { height: 36px; max-width: 100%; }
+.rec .cat { padding: 6px 8px; width: 150px; }
+#rec-save #rec-cat { flex: 1 1 160px; }
+.repl-note { margin: 0; color: var(--muted); font-size: .85rem; }
 
 /* Historikk */
 .hist { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
