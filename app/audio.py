@@ -22,6 +22,7 @@ FFPROBE = "ffprobe"
 
 BEEP_HZ = 1000.0
 BEEP_FADE_MS = 10.0
+BEEP_MIN_MS = 120.0         # korteste pip
 BEEP_REL_DB = -6.0          # pip litt lavere enn omkringliggende tale
 REF_SECONDS = 1.0           # RMS-referansevindu før/etter hullet
 DEFAULT_REF_RMS = 0.03      # ca. -30 dBFS, brukes hvis alt rundt er stille
@@ -215,7 +216,14 @@ class _Plan:
                 a, b = min(a, o0), max(b, o0 + L)
                 overlays.append(_Overlay(o0, o0 + L, "rec", rec, word=(s, e)))
             elif kind == "beep":
-                beeps.append([a, b])
+                # Pipet følger selve ordet (ikke dempemarginen), men er minst BEEP_MIN_MS
+                # og sentrert på ordet om ordet er svært kort.
+                lo, hi = s, e
+                mn = int(BEEP_MIN_MS * sr / 1000.0)
+                if hi - lo < mn:
+                    c = (lo + hi) // 2
+                    lo, hi = c - mn // 2, c - mn // 2 + mn
+                beeps.append([lo, hi])
             ducks.append([a, b])
 
         # pip i overlappende/nære hull slås sammen til ett

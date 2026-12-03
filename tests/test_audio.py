@@ -104,6 +104,28 @@ def test_beep_is_1khz_and_level_matched(media, tmp_path):
     assert np.max(np.abs(b)) < 1.0
 
 
+def test_beep_lasts_about_as_long_as_the_word(media, tmp_path):
+    """Pipet skal følge ordet – ikke dempemarginen (80 ms) på hver side."""
+    out = build(media, tmp_path, [dict(start=3.0, end=3.4, replacement="beep", recording_path=None)])
+    b = decode(out)
+    def tone(lo, hi):  # andel energi rundt 1 kHz
+        x = seg(b, lo, hi)
+        f = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+        hz = np.fft.rfftfreq(len(x), 1 / 48000)
+        return f[(hz > 950) & (hz < 1050)].sum() / (f.sum() + 1e-12)
+    assert tone(3.05, 3.35) > 0.8                       # pip mens ordet varer
+    assert tone(2.93, 2.99) < 0.2 and tone(3.41, 3.47) < 0.2   # ikke i marginene
+    # men marginene er fortsatt dempet
+    a = decode(media)
+    assert db(rms(seg(b, 2.93, 2.99))) - db(rms(seg(a, 2.93, 2.99))) < -20
+
+
+def test_very_short_word_gets_minimum_beep(media, tmp_path):
+    out = build(media, tmp_path, [dict(start=3.0, end=3.02, replacement="beep", recording_path=None)])
+    b = decode(out)
+    assert abs(peak_freq(seg(b, 2.97, 3.05)) - 1000) < 30   # ca. 120 ms, sentrert på ordet
+
+
 def test_recording_centered_and_longer_than_hit_extends_duck(media, tmp_path):
     rec = tmp_path / "rec.wav"
     ff("-f", "lavfi", "-i", "sine=f=600:d=0.6:r=48000", "-af", "volume=0.5", "-ac", "1", rec)
