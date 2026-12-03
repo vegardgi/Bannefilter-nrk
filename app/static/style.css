@@ -193,3 +193,17 @@ label.inline { display: inline-flex; gap: 8px; align-items: center; font-size: .
   .bar i, .switch .track, .switch .track::after { transition: none; }
   .timer::before { animation: none; }
 }
+
+/* Treff og ordliste som nedtrekksfelt (lukket som utgangspunkt) */
+.lists { padding-top: 6px; padding-bottom: 6px; }
+details.acc + details.acc { border-top: 1px solid var(--line, rgba(127,127,127,.25)); }
+details.acc > summary { list-style: none; cursor: pointer; display: flex; align-items: center;
+  justify-content: space-between; gap: 12px; padding: 12px 0; min-height: 44px; }
+details.acc > summary::-webkit-details-marker { display: none; }
+details.acc > summary h2 { margin: 0; display: flex; align-items: center; gap: 8px; }
+details.acc > summary::after { content: ""; width: 9px; height: 9px; flex: none; margin-right: 4px;
+  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
+  transform: rotate(45deg); transition: transform .15s ease; opacity: .7; }
+details.acc[open] > summary::after { transform: rotate(-135deg); }
+details.acc > summary:focus-visible { outline: 2px solid var(--accent, #c8382b); outline-offset: 2px; border-radius: 6px; }
+details.acc .acc-body { padding-bottom: 12px; }

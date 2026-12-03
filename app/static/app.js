@@ -211,9 +211,11 @@ function renderProgram() {
   const sec = $("sec-program");
   if (!p || p.status === "error" || isBusy(p) && !p.video_url) {
     sec.hidden = true;
+    $("acc-hits").hidden = true;
     return;
   }
   sec.hidden = false;
+  $("acc-hits").hidden = false;
   $("h-program").textContent = p.title || p.id;
   $("prog-meta").textContent = p.duration_s ? `${fmtTime(p.duration_s)} · ${p.hits_enabled ?? 0} av ${p.hits_total ?? 0} treff aktive` : "";
   renderDirty();
@@ -472,6 +474,8 @@ function setupMode() {
 
 function renderWords() {
   const list = $("words");
+  const active = state.words.filter((w) => w.enabled && w.match !== "allow").length;
+  $("word-count").textContent = `${active} ord`;
   list.replaceChildren(
     ...state.words.map((w) => {
       const li = el("li", { class: "word" + (w.enabled ? "" : " off") });

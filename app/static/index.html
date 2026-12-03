@@ -47,13 +47,34 @@
         (f.eks. <code>http://min-mac.local:8000</code>), ikke <code>localhost</code> – Apple TV henter strømmen selv.</p>
     </div>
 
-    <div class="card">
-      <div class="title-row">
-        <h2>Treff <span id="hit-count" class="badge"></span></h2>
+  </section>
+
+  <section class="card lists" aria-label="Treff og ordliste">
+    <details class="acc" id="acc-hits" hidden>
+      <summary><h2>Treff <span id="hit-count" class="badge"></span></h2></summary>
+      <div class="acc-body">
+        <p id="hits-empty" class="muted" hidden>Ingen treff i dette programmet.</p>
+        <ul id="hits" class="hits"></ul>
       </div>
-      <p id="hits-empty" class="muted" hidden>Ingen treff i dette programmet.</p>
-      <ul id="hits" class="hits"></ul>
-    </div>
+    </details>
+    <details class="acc" id="acc-words">
+      <summary><h2 id="h-words">Ordliste <span id="word-count" class="badge"></span></h2></summary>
+      <div class="acc-body">
+        <form id="form-word" class="word-add">
+          <input id="word-new" type="text" placeholder="Nytt ord" autocomplete="off" autocapitalize="off" required aria-label="Nytt ord">
+          <select id="word-match" aria-label="Matchtype"></select>
+          <select id="word-repl" aria-label="Erstatning"></select>
+          <select id="word-rec" aria-label="Opptak" hidden></select>
+          <input id="word-cat" type="text" list="categories" placeholder="Type (f.eks. Skitt)" autocomplete="off" aria-label="Type">
+          <button class="btn primary" type="submit">Legg til</button>
+        </form>
+        <p class="muted small">
+          <b>Stamme</b>: treffer også bøyninger og sammensetninger. <b>Eksakt</b>: kun nøyaktig dette ordet.
+          <b>Unntak</b>: ordet pipes aldri, selv om en stamme ellers ville truffet.
+        </p>
+        <ul id="words" class="words"></ul>
+      </div>
+    </details>
   </section>
 
   <section class="card" aria-labelledby="h-mode">
@@ -71,22 +92,6 @@
     <p class="muted small">Ord uten opptak bruker sitt eget valg (pip eller stillhet).</p>
   </section>
 
-  <section class="card" aria-labelledby="h-words">
-    <h2 id="h-words">Ordliste</h2>
-    <form id="form-word" class="word-add">
-      <input id="word-new" type="text" placeholder="Nytt ord" autocomplete="off" autocapitalize="off" required aria-label="Nytt ord">
-      <select id="word-match" aria-label="Matchtype"></select>
-      <select id="word-repl" aria-label="Erstatning"></select>
-      <select id="word-rec" aria-label="Opptak" hidden></select>
-      <input id="word-cat" type="text" list="categories" placeholder="Type (f.eks. Skitt)" autocomplete="off" aria-label="Type">
-      <button class="btn primary" type="submit">Legg til</button>
-    </form>
-    <p class="muted small">
-      <b>Stamme</b>: treffer også bøyninger og sammensetninger. <b>Eksakt</b>: kun nøyaktig dette ordet.
-      <b>Unntak</b>: ordet pipes aldri, selv om en stamme ellers ville truffet.
-    </p>
-    <ul id="words" class="words"></ul>
-  </section>
 
   <section class="card" aria-labelledby="h-rec">
     <h2 id="h-rec">Egne opptak</h2>
