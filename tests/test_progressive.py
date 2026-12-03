@@ -908,3 +908,61 @@ def test_group_chunks_limits_speech_per_group():
                  [{"start": 400, "end": 650}], [{"start": 650, "end": 900}],
                  [{"start": 900, "end": 1000}, {"start": 1100, "end": 1150}]]
     assert group_chunks([], 250) == []
+
+
+# --- Gruppevis oppdatering av avspillingsgrensen ------------------------------
+
+class _GroupFake:
+    """Falsk transcribe med transcribe_groups: grupper gitt som (start, slutt)."""
+    def __init__(self, groups):
+        self.groups = groups
+
+    def transcribe_groups(self, audio, offset):
+        for i, (a, b) in enumerate(self.groups):
+            yield {"start": a, "end": b, "last": i == len(self.groups) - 1,
+                   "segments": [{"start": a, "end": b, "text": "x",
+                                 "words": [{"w": "x", "start": a, "end": b, "p": 1.0}]}]}
+
+
+def _runner_with(groups):
+    from app.jobs import JobRunner
+    r = JobRunner.__new__(JobRunner)
+    r.m = type("M", (), {"transcribe": _GroupFake(groups)})()
+    r._check = lambda pid: None
+    return r
+
+
+def test_window_by_groups_moves_limit_after_each_group():
+    r = _runner_with([(102, 110), (115, 125), (140, 150), (160, 170)])
+    calls, tr = [], {"segments": []}
+    new = r._window_by_groups("p", tr, None, 100.0, 220.0, False, calls.append)
+    assert calls == [110, 125, 150, 220] and new == 220       # grensen flyttes underveis
+    assert len(tr["segments"]) == 4
+
+
+def test_window_by_groups_redoes_cut_last_group():
+    r = _runner_with([(102, 110), (115, 125), (200, 219.9)])   # siste gruppe når vindusslutt
+    calls, tr = [], {"segments": []}
+    new = r._window_by_groups("p", tr, None, 100.0, 220.0, False, calls.append)
+    assert new == 200 and calls[-1] == 200                    # tas på nytt fra 200 s
+    assert [s["start"] for s in tr["segments"]] == [102, 115]
+
+
+def test_window_by_groups_final_window_keeps_everything():
+    r = _runner_with([(102, 110), (200, 219.9)])
+    calls, tr = [], {"segments": []}
+    assert r._window_by_groups("p", tr, None, 100.0, 220.0, True, calls.append) == 220
+    assert len(tr["segments"]) == 2 and calls[-1] == 220
+
+
+def test_window_by_groups_single_long_group_is_committed():
+    r = _runner_with([(100.2, 219.95)])
+    calls, tr = [], {"segments": []}
+    assert r._window_by_groups("p", tr, None, 100.0, 220.0, False, calls.append) == 220
+
+
+def test_window_by_groups_no_speech_moves_to_end():
+    r = _runner_with([])
+    calls, tr = [], {"segments": []}
+    assert r._window_by_groups("p", tr, None, 0.0, 30.0, False, calls.append) == 30
+    assert calls == [30]

@@ -762,6 +762,14 @@ function init() {
   setupMode();
   setupRecording();
   $("video").addEventListener("play", stopPreview);
+// Når avspillingen tar igjen behandlingen: si fra at den fortsetter av seg selv.
+$("video").addEventListener("waiting", () => {
+  const p = state.program, v = $("video");
+  if (p && isBusy(p) && p.playable_until && v.currentTime >= p.playable_until - 8) {
+    $("catchup").hidden = false;
+  }
+});
+$("video").addEventListener("playing", () => { $("catchup").hidden = true; });
 $("video").addEventListener("error", () => {
   const e = $("video").error;
   if (e) toast(`Videoen kan ikke spilles (feil ${e.code}${e.message ? ": " + e.message : ""})`);

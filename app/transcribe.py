@@ -143,13 +143,18 @@ def group_chunks(chunks: list[dict], max_samples: float) -> list[list[dict]]:
     return groups
 
 
-def transcribe_window(audio, offset_s: float) -> list[dict]:
-    """Transkriberer et utsnitt (float32, 16 kHz) og returnerer segmenter med
-    tider i programtid (offset_s lagt til).
+def transcribe_groups(audio, offset_s: float):
+    """Transkriberer et utsnitt (float32, 16 kHz) gruppe for gruppe.
 
     Tale finnes med VAD og samles i grupper på maks 30 s som dekodes hver for seg
     (WhisperX-metoden). Vanlig sekvensiell dekoding over sammenklemt tale hoppet i
-    våre målinger av og til over et halvt minutt tale – også med banneord."""
+    våre målinger av og til over et halvt minutt tale – også med banneord.
+
+    Gir én dict per gruppe etter hvert som de blir ferdige:
+    {"start", "end" (programtid for gruppens tale), "last" (siste gruppe),
+     "segments": [{start, end, text, words:[{w, start, end, p}]}]}.
+    Grensene mellom grupper ligger i pauser, så alt før en ferdig gruppes slutt er
+    trygt å strømme selv om resten av utsnittet ikke er transkribert ennå."""
     import numpy as np
     from faster_whisper.vad import SpeechTimestampsMap, VadOptions, get_speech_timestamps
 
@@ -160,10 +165,11 @@ def transcribe_window(audio, offset_s: float) -> list[dict]:
         decode = lambda x: mlx_backend.decode(x, _mlx_repo())  # noqa: E731
     else:
         decode = _decode_cpu
-    out = []
-    for group in group_chunks(chunks, GROUP_S * SR):
+    groups = group_chunks(chunks, GROUP_S * SR)
+    for gi, group in enumerate(groups):
         speech = np.concatenate([audio[c["start"]:c["end"]] for c in group])
         tmap = SpeechTimestampsMap(group, SR)
+        segs = []
         for seg in decode(speech):
             words = []
             for w in seg["words"]:
@@ -171,11 +177,16 @@ def transcribe_window(audio, offset_s: float) -> list[dict]:
                 words.append({"w": w["w"], "p": w["p"],
                               "start": tmap.get_original_time(w["start"], ci) + offset_s,
                               "end": tmap.get_original_time(w["end"], ci, is_end=True) + offset_s})
-            if not words:
-                continue
-            out.append({"start": words[0]["start"], "end": words[-1]["end"],
-                        "text": seg["text"], "words": words})
-    return out
+            if words:
+                segs.append({"start": words[0]["start"], "end": words[-1]["end"],
+                             "text": seg["text"], "words": words})
+        yield {"start": group[0]["start"] / SR + offset_s, "end": group[-1]["end"] / SR + offset_s,
+               "last": gi == len(groups) - 1, "segments": segs}
+
+
+def transcribe_window(audio, offset_s: float) -> list[dict]:
+    """Som transcribe_groups, men samlet: alle segmenter i utsnittet."""
+    return [s for g in transcribe_groups(audio, offset_s) for s in g["segments"]]
 
 
 def _decode_cpu(speech) -> list[dict]:

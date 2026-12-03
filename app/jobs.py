@@ -331,6 +331,29 @@ class JobRunner:
     CHUNK_S = 120.0         # deretter lange vinduer (korte vinduer er mye tregere per sekund lyd)
     COMMIT_MARGIN_S = 4.0   # segmenter så nær vindusslutten transkriberes på nytt i neste vindu
 
+    MIN_UPDATE_S = 8.0      # oppdater avspillingsgrensen minst så mange sekunder om gangen
+
+    def _window_by_groups(self, pid: str, transcript: dict, audio, pos: float, end: float,
+                          final: bool, progress) -> float:
+        """Transkriberer vinduet [pos, end) gruppe for gruppe og flytter grensen etter
+        hver ferdige gruppe. En siste gruppe som når helt ut til vinduets slutt kan
+        være kuttet midt i tale; den tas på nytt i neste vindu. Returnerer ny posisjon."""
+        last_update = pos
+        for g in self.m.transcribe.transcribe_groups(audio, pos):
+            self._check(pid)
+            cut = g["last"] and not final and g["end"] >= end - 0.3
+            if cut and g["start"] > pos + 1.0:
+                progress(g["start"])              # alt før gruppen er ferdig (pause)
+                return g["start"]                 # gruppen tas på nytt i neste vindu
+            transcript["segments"] += g["segments"]
+            if g["last"]:
+                break
+            if g["end"] - last_update >= self.MIN_UPDATE_S:
+                progress(g["end"])
+                last_update = g["end"]
+        progress(end)                             # resten av vinduet er ferdig (eller stille)
+        return end
+
     def _progressive_ok(self) -> bool:
         return (hasattr(self.m.transcribe, "transcribe_window")
                 and hasattr(self.m.nrk, "AudioDownload"))
@@ -360,6 +383,30 @@ class JobRunner:
                     break
                 audio = self.m.transcribe.read_wav_window(wav, pos, end)
                 t_win = time.monotonic()
+                if hasattr(self.m.transcribe, "transcribe_groups"):
+                    # Gruppe for gruppe: avspillingsgrensen flyttes etter hvert taleavsnitt
+                    # (maks 30 s tale) i stedet for etter hele vinduet.
+                    def progress(committed: float) -> None:
+                        nonlocal t_start, pos_start, first
+                        transcript["transcribed_until"] = committed
+                        self.db.save_transcript(pid, transcript)
+                        rate = None
+                        if t_start is None:
+                            t_start, pos_start = time.monotonic(), committed
+                        elif time.monotonic() > t_start:
+                            rate = (committed - pos_start) / (time.monotonic() - t_start)
+                        first = False
+                        if total:
+                            lo, hi = STAGES["transcribing"]
+                            self.db.update_program(pid, progress=lo + (hi - lo) * min(1.0, committed / total))
+                        self._match_and_build(pid, build=build, safe_until=committed, rate=rate)
+
+                    pos = self._window_by_groups(pid, transcript, audio, pos, end, final, progress)
+                    log.info("%s: transkriberte til %.0f s (vindu på %.1f s)", pid, pos,
+                             time.monotonic() - t_win)
+                    if final:
+                        break
+                    continue
                 segs = self.m.transcribe.transcribe_window(audio, pos)
                 log.info("%s: transkriberte %.0f–%.0f s på %.1f s", pid, pos, end, time.monotonic() - t_win)
                 if final:
